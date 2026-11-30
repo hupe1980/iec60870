@@ -435,3 +435,72 @@ fn watch_scopes_points_to_the_requested_station_and_qualifies_time_on_request() 
         }
     }
 }
+
+#[test]
+fn cli_command_announces_each_step_and_exits_3_on_refusal() {
+    let sim = Running::start(&["--demo", "--bind", "127.0.0.1:0"]);
+    let addr = sim.banner["addr"].as_str().unwrap();
+    let out = run(&["--json", "client", addr, "cmd", "5000", "double", "off"], b"");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("sending C_DC_NA_1 (46)") && stderr.contains("CA 1 IOA 5000, select-before-operate"), "{stderr}");
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout).into_iter().map(Result::unwrap).collect();
+    let steps: Vec<_> = rows.iter().map(|r| r["step"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["selected", "confirmed", "terminated"]);
+    assert!(rows.iter().all(|r| r["kind"] == "step" && r["action"] == "cmd" && r["ioa"] == 5000 && r["mode"] == "sbo" && r["type_id"] == 46));
+    let status = run(&["--json", "client", addr, "read", "100"], b"");
+    let point = serde_json::Deserializer::from_slice(&status.stdout).into_iter::<Value>().next().unwrap().unwrap();
+    assert_eq!(point["value"], "OFF");
+
+    let text = run(&["client", addr, "cmd", "5002", "step", "up", "--direct", "--time"], b"");
+    assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+    assert!(String::from_utf8_lossy(&text.stderr).contains("C_RC_TA_1 (60)"));
+    let lines: Vec<_> = std::str::from_utf8(&text.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("IOA 5002") && lines[0].contains(": confirmed") && lines[1].contains(": terminated"));
+    let negative = run(&["client", addr, "cmd", "6000", "setpoint", "-1.5", "--direct"], b"");
+    assert!(negative.status.success(), "{}", String::from_utf8_lossy(&negative.stderr));
+    assert!(String::from_utf8_lossy(&negative.stdout).contains("set point -1.5: terminated"));
+
+    let bits = run(&["client", addr, "cmd", "7", "bits", "0xff"], b"");
+    assert_eq!(bits.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bits.stderr).contains("C_BO_NA_1 (51) bitstring 0x000000ff to CA 1 IOA 7, direct execute"));
+    for args in [&["5003", "single", "on"][..], &["5000", "double", "on", "--direct"]] {
+        let mut cmd = vec!["--json", "client", addr, "cmd"];
+        cmd.extend(args);
+        let out = run(&cmd, b"");
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("negative confirmation"));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["step"], "refused");
+        assert_eq!(row["cause"], 7);
+    }
+}
+
+#[test]
+fn cli_command_rejects_invalid_values_before_connecting() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    for (kind, value) in [
+        ("single", "maybe"),
+        ("double", "1"),
+        ("step", "on"),
+        ("setpoint", "NaN"),
+        ("setpoint", "1e99"),
+        ("scaled", "-32769"),
+        ("normalized", "-1.5"),
+        ("bits", "0x+1"),
+        ("bits", "4294967296"),
+        ("unknown", "on"),
+    ] {
+        let out = run(&["client", &addr, "cmd", "5000", kind, value], b"");
+        assert_eq!(out.status.code(), Some(2), "{kind} {value}");
+        assert_eq!(out.stdout, b"");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("sending"));
+    }
+    assert!(String::from_utf8_lossy(&run(&["client", &addr, "cmd", "5000", "single", "maybe"], b"").stderr).contains("on or off"));
+    assert!(String::from_utf8_lossy(&run(&["client", &addr, "cmd", "5000", "maybe", "on"], b"").stderr).contains("possible values"));
+    assert_eq!(run(&["client", &addr, "--ca", "65535", "cmd", "5000", "single", "on"], b"").status.code(), Some(2));
+    assert!(listener.accept().is_err(), "an invalid command must not connect");
+}
