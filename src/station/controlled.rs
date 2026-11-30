@@ -10,7 +10,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use super::command::{Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Decision, Parameter, ParameterRequest, Phase, RefuseCommands};
+use super::command::{
+    Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Decision, OperationId, Parameter, ParameterRequest, Phase, RefuseCommands,
+    TerminateError,
+};
 use super::database::{PointSource, UpdateError};
 use super::link::{Class, LinkClosed, LinkEvent, StationLink};
 use super::value::{self, TimeFormat, Value, ValueKind};
@@ -49,6 +52,18 @@ impl fmt::Display for GroupId {
         write!(f, "group {}", self.0)
     }
 }
+
+/// The executes one connection may hold [pending](Decision::Pending) at once (16). While it
+/// holds this many, its further executes are refused without asking the handler.
+///
+/// ```
+/// assert_eq!(iec60870::station::MAX_PENDING_COMMANDS, 16);
+/// ```
+pub const MAX_PENDING_COMMANDS: usize = 16;
+
+/// How many abandoned operations a station remembers, to answer a late termination with
+/// [`TerminateError::Abandoned`].
+const ABANDONED_MEMORY: usize = 64;
 
 /// How a controlled station behaves.
 ///
@@ -123,6 +138,13 @@ pub enum ServerEvent {
         cancellation: bool,
         /// The decision returned to the controlling station.
         decision: Decision,
+    },
+    /// The connection of a [pending](Decision::Pending) execute closed before the application
+    /// terminated it: no termination was sent, and terminating it now fails with
+    /// [`TerminateError::Abandoned`].
+    CommandAbandoned {
+        /// The request, with its connection and operation.
+        request: CommandRequest,
     },
     /// A selected file transfer ended.
     #[cfg(feature = "file-transfer")]
@@ -267,6 +289,14 @@ struct Connection<L> {
     closed: bool,
 }
 
+/// An execute answered [`Decision::Pending`], waiting for its termination.
+#[derive(Debug)]
+struct PendingCommand {
+    request: CommandRequest,
+    /// The execute as received, mirrored as its termination.
+    asdu: Asdu,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Selection {
     connection: ConnectionId,
@@ -325,6 +355,9 @@ pub struct ControlledStation<L> {
     connections: Vec<Connection<L>>,
     next_id: u32,
     selections: BTreeMap<(CommonAddress, Ioa), Selection>,
+    next_operation: u64,
+    pending_commands: BTreeMap<OperationId, PendingCommand>,
+    abandoned: VecDeque<OperationId>,
     out: VecDeque<Output>,
     deadline_dirty: bool,
     flush_soon: bool,
@@ -358,6 +391,9 @@ impl<L: StationLink> ControlledStation<L> {
             connections: Vec::new(),
             next_id: 1,
             selections: BTreeMap::new(),
+            next_operation: 1,
+            pending_commands: BTreeMap::new(),
+            abandoned: VecDeque::new(),
             out: VecDeque::new(),
             deadline_dirty: false,
             flush_soon: false,
@@ -482,6 +518,57 @@ impl<L: StationLink> ControlledStation<L> {
     /// The events of `group` not yet acknowledged (unsent and in flight).
     pub fn pending_events(&self, group: GroupId) -> usize {
         self.groups.get(usize::from(group.0)).map_or(0, |g| g.pending.len() + g.in_flight)
+    }
+
+    /// The [pending](Decision::Pending) executes not yet terminated, oldest first.
+    pub fn pending_commands(&self) -> impl Iterator<Item = &CommandRequest> + '_ {
+        self.pending_commands.values().map(|p| &p.request)
+    }
+
+    /// Terminates an execute the handler answered [`Decision::Pending`]: positively when
+    /// `success`, else negatively.
+    ///
+    /// On success the handler's [`feedback`](CommandHandler::feedback) is asked first, as for
+    /// an accepted execute. The termination goes out on the connection the execute came from,
+    /// with the next [`handle_timeout`](Self::handle_timeout) (the station asks for one with
+    /// [`Output::Deadline`]). An operation terminates once: a second termination, or one after
+    /// its connection closed, fails and sends nothing.
+    ///
+    #[cfg_attr(feature = "cs104", doc = "```")]
+    #[cfg_attr(not(feature = "cs104"), doc = "```ignore")]
+    /// use iec60870::cs104::Cs104Link;
+    /// use iec60870::prelude::*;
+    /// use iec60870::station::{ControlledStation, OperationId, ServerConfig, TerminateError};
+    ///
+    /// let clock = || Cp56Time2a::from_unix_millis(1_795_000_000_000).unwrap();
+    /// let mut station = ControlledStation::<Cs104Link>::new(Database::new(), ServerConfig::default(), clock);
+    /// let unknown = station.terminate(OperationId(1), true, &mut |_: &_| Decision::Refuse);
+    /// assert_eq!(unknown, Err(TerminateError::NotPending(OperationId(1))));
+    /// ```
+    pub fn terminate(&mut self, operation: OperationId, success: bool, handler: &mut dyn CommandHandler) -> Result<(), TerminateError> {
+        let Some(pending) = self.pending_commands.remove(&operation) else {
+            return Err(if self.abandoned.contains(&operation) { TerminateError::Abandoned(operation) } else { TerminateError::NotPending(operation) });
+        };
+        let Some(i) = self.index(pending.request.connection) else {
+            // Unreachable: a closing connection abandons its operations.
+            self.abandon(pending.request);
+            return Err(TerminateError::Abandoned(operation));
+        };
+        let request = pending.request;
+        let feedback = if success { handler.feedback(&request, self.database.as_ref()) } else { None };
+        let result = feedback.map_or(Ok(()), |(ioa, value)| self.update(request.common_address, ioa, value).map_err(TerminateError::Feedback));
+        self.mirror(i, &pending.asdu, Cause::ACTIVATION_TERMINATION, !success || result.is_err());
+        self.flush_soon = true;
+        self.deadline_dirty = true;
+        result
+    }
+
+    fn abandon(&mut self, request: CommandRequest) {
+        if self.abandoned.len() >= ABANDONED_MEMORY {
+            self.abandoned.pop_front();
+        }
+        self.abandoned.push_back(request.operation);
+        self.out.push_back(Output::Event(ServerEvent::CommandAbandoned { request }));
     }
 
     /// ASDUs dropped because they did not decode.
@@ -690,6 +777,12 @@ impl<L: StationLink> ControlledStation<L> {
                     grp.started = None;
                 }
                 self.selections.retain(|_, s| s.connection != id);
+                let abandoned: Vec<OperationId> = self.pending_commands.iter().filter(|(_, p)| p.request.connection == id).map(|(op, _)| *op).collect();
+                for op in abandoned {
+                    if let Some(p) = self.pending_commands.remove(&op) {
+                        self.abandon(p.request);
+                    }
+                }
                 if let Some(c) = self.connections.get_mut(i) {
                     c.closed = true;
                     c.replies.clear();
@@ -1059,7 +1152,7 @@ impl<L: StationLink> ControlledStation<L> {
         for ca in self.targets(asdu.common_address) {
             let mut confirmation = asdu.clone();
             confirmation.common_address = ca;
-            if handler.counter_interrogation(ca, qcc) == Decision::Refuse {
+            if handler.counter_interrogation(ca, qcc) != Decision::Accept {
                 self.mirror(i, &confirmation, Cause::ACTIVATION_CON, true);
                 continue;
             }
@@ -1211,8 +1304,11 @@ impl<L: StationLink> ControlledStation<L> {
         let select = command.is_select();
         let originator = asdu.cot.originator;
         let type_id = asdu.type_id();
+        let operation = OperationId(self.next_operation);
+        self.next_operation = self.next_operation.saturating_add(1);
         let request = CommandRequest {
             connection,
+            operation,
             common_address: ca,
             ioa,
             command: command.execute(),
@@ -1221,14 +1317,11 @@ impl<L: StationLink> ControlledStation<L> {
             test: asdu.cot.test,
             time,
         };
-        let confirm = |station: &mut Self, reply, refused: bool| {
-            station.out.push_back(Output::Event(ServerEvent::CommandDecision {
-                request,
-                cancellation: cause == Cause::DEACTIVATION,
-                decision: Decision::from(!refused),
-            }));
-            station.mirror(i, asdu, reply, refused);
+        let decide = |station: &mut Self, reply, decision: Decision| {
+            station.out.push_back(Output::Event(ServerEvent::CommandDecision { request, cancellation: cause == Cause::DEACTIVATION, decision }));
+            station.mirror(i, asdu, reply, decision == Decision::Refuse);
         };
+        let confirm = |station: &mut Self, reply, refused: bool| decide(station, reply, Decision::from(!refused));
         if !self.database.has_common_address(ca) {
             return confirm(self, Cause::UNKNOWN_COMMON_ADDRESS, true);
         }
@@ -1275,14 +1368,23 @@ impl<L: StationLink> ControlledStation<L> {
             CommandMode::Direct => live.is_none(),
             CommandMode::DirectOrSelect => live.is_none() || matches,
         };
-        if !allowed {
+        let pending = self.pending_commands.values().filter(|p| p.request.connection == connection).count();
+        if !allowed || pending >= MAX_PENDING_COMMANDS {
             return confirm(self, Cause::ACTIVATION_CON, true);
         }
-        let accepted = handler.execute(&request) == Decision::Accept
-            && handler.feedback(&request, self.database.as_ref()).is_none_or(|(ioa, value)| self.update(ca, ioa, value).is_ok());
-        confirm(self, Cause::ACTIVATION_CON, !accepted);
-        if accepted {
-            self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, false);
+        match handler.execute(&request) {
+            Decision::Accept => {
+                let accepted = handler.feedback(&request, self.database.as_ref()).is_none_or(|(ioa, value)| self.update(ca, ioa, value).is_ok());
+                confirm(self, Cause::ACTIVATION_CON, !accepted);
+                if accepted {
+                    self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, false);
+                }
+            }
+            Decision::Pending => {
+                self.pending_commands.insert(operation, PendingCommand { request, asdu: asdu.clone() });
+                decide(self, Cause::ACTIVATION_CON, Decision::Pending);
+            }
+            Decision::Refuse => confirm(self, Cause::ACTIVATION_CON, true),
         }
     }
 

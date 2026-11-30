@@ -12,7 +12,7 @@ The Protocol Implementation Conformance Statement (PICS) describes type and proc
 
 ## Procedure coverage
 
-Of 56 project cases, 36 have tests covering the case, 18 have partial coverage and 2 have no test. 27 include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).
+Of 56 project cases, 37 have tests covering the case, 18 have partial coverage and 1 have no test. 28 include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).
 
 <details>
 <summary>Test evidence by procedure</summary>
@@ -206,8 +206,14 @@ Of 56 project cases, 36 have tests covering the case, 18 have partial coverage a
   - `station_controlled::time_tagged_commands_pass_their_time_to_the_handler`
   - `interop_station::lib60870_client_runs_every_procedure_against_our_server`
   - Open · the validity window of a time-tagged command
-- **STA-COMMAND-PENDING** · a long-running command is confirmed now and terminated later
-  - Open · a deferred activation termination
+- **STA-COMMAND-PENDING** · a long-running command is confirmed now and terminated later, once, or abandoned with its connection
+  - `station_controlled::a_pending_execute_is_confirmed_at_once_and_terminated_when_the_application_says_so`
+  - `station_controlled::a_pending_execute_can_terminate_negatively`
+  - `station_controlled::a_pending_execute_terminates_exactly_once`
+  - `station_controlled::a_pending_execute_is_abandoned_when_its_connection_closes_and_never_terminated_elsewhere`
+  - `station_controlled::a_connection_holds_at_most_max_pending_commands`
+  - `station_adapters::a_pending_command_terminates_later_through_the_async_server_handle`
+  - `interop_station::lib60870_client_sees_deferred_terminations_and_an_abandoned_command_is_never_terminated`
 - **STA-NEGATIVE** · unknown type, cause, common address and IOA (COT 44-47) and refused commands are confirmed negatively
   - `station_controlled::unknown_type_is_cot_44`
   - `station_controlled::unknown_cause_is_cot_45`

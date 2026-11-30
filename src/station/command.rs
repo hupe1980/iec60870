@@ -279,6 +279,8 @@ pub enum Phase {
 pub struct CommandRequest {
     /// The connection it arrived on.
     pub connection: ConnectionId,
+    /// This request, to terminate later when the handler answers [`Decision::Pending`].
+    pub operation: OperationId,
     /// The common address.
     pub common_address: CommonAddress,
     /// The command point.
@@ -308,6 +310,56 @@ impl fmt::Display for CommandRequest {
         Ok(())
     }
 }
+
+/// One command request of a controlled station, as carried by [`CommandRequest::operation`].
+///
+/// The station numbers requests from 1 and never reuses a number, so a stale identifier can
+/// never terminate a later command.
+///
+/// ```
+/// use iec60870::station::OperationId;
+/// assert_eq!(OperationId(7).to_string(), "operation 7");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OperationId(pub u64);
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "operation {}", self.0)
+    }
+}
+
+/// Why a pending execute could not be terminated.
+///
+/// ```
+/// use iec60870::station::{OperationId, TerminateError};
+/// assert_eq!(TerminateError::Abandoned(OperationId(4)).to_string(), "operation 4 was abandoned: its connection closed");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminateError {
+    /// Not pending: never answered [`Decision::Pending`], already terminated, or abandoned
+    /// before the last 64 abandonments the station remembers.
+    NotPending(OperationId),
+    /// Its connection closed first, as
+    /// [`ServerEvent::CommandAbandoned`](super::ServerEvent::CommandAbandoned) reported; nothing
+    /// was sent.
+    Abandoned(OperationId),
+    /// The [`feedback`](CommandHandler::feedback) update failed, so the termination sent was
+    /// negative.
+    Feedback(super::UpdateError),
+}
+
+impl fmt::Display for TerminateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TerminateError::NotPending(id) => write!(f, "{id} is not pending"),
+            TerminateError::Abandoned(id) => write!(f, "{id} was abandoned: its connection closed"),
+            TerminateError::Feedback(e) => write!(f, "feedback failed ({e}); terminated negatively"),
+        }
+    }
+}
+
+impl core::error::Error for TerminateError {}
 
 /// A parameter of a measured value (110–112) or a parameter activation (113).
 ///
@@ -370,8 +422,21 @@ pub struct ParameterRequest {
 
 /// A handler's answer: the station turns it into a positive or negative confirmation.
 ///
+/// An execute that takes time (a breaker that needs seconds to travel) answers
+/// [`Pending`](Self::Pending): the station confirms at once and sends the activation
+/// termination when the application terminates [`CommandRequest::operation`] —
+/// `ControlledStation::terminate`, `ServerHandle::terminate` or `AsyncServerHandle::terminate`.
+///
 /// ```
-/// use iec60870::station::Decision;
+/// use iec60870::station::{CommandRequest, Decision};
+/// use std::sync::mpsc;
+///
+/// let (started, operations) = mpsc::channel();
+/// let handler = move |r: &CommandRequest| {
+///     started.send(r.operation).unwrap(); // the process reports back with this id
+///     Decision::Pending
+/// };
+/// # let _ = (handler, operations);
 /// assert_eq!(Decision::from(true), Decision::Accept);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -380,6 +445,15 @@ pub enum Decision {
     Accept,
     /// Confirm negatively.
     Refuse,
+    /// For an execute only: confirm positively now, terminate when the application says so.
+    ///
+    /// A pending execute is terminated exactly once. If its connection closes first, the
+    /// station reports [`ServerEvent::CommandAbandoned`](super::ServerEvent::CommandAbandoned)
+    /// and a later termination is refused; it is never sent on another connection. A connection
+    /// holds at most [`MAX_PENDING_COMMANDS`](super::MAX_PENDING_COMMANDS) pending executes;
+    /// beyond that its executes are refused without asking the handler. Anywhere other than
+    /// [`CommandHandler::execute`], `Pending` is a refusal.
+    Pending,
 }
 
 impl From<bool> for Decision {
@@ -408,12 +482,17 @@ impl From<bool> for Decision {
 /// takes(&mut handler);
 /// ```
 pub trait CommandHandler {
-    /// Executes a command (direct, or after its accepted select).
+    /// Executes a command (direct, or after its accepted select). Answer
+    /// [`Decision::Pending`] for one that completes later.
     fn execute(&mut self, request: &CommandRequest) -> Decision;
 
-    /// Optional monitored-point update in the same common address after an accepted execute.
+    /// Optional monitored-point update in the same common address after a successful execute.
     /// The station applies it before confirming and before processing the next command.
     /// An unknown IOA or incompatible value makes the station refuse the command.
+    ///
+    /// For an execute answered [`Decision::Pending`] it is asked when the application
+    /// terminates the operation successfully, and a failed update turns the termination
+    /// negative.
     fn feedback(&mut self, _request: &CommandRequest, _database: &dyn super::PointSource) -> Option<(Ioa, super::Value)> {
         None
     }

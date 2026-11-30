@@ -139,8 +139,9 @@ fn rust_server(image: &str, pki: &Pki, version: &str, protocol: &str) {
     let out = cmd.args([image, "station-client", "-h", host, "-p", &port.to_string()]).output().unwrap();
     let log = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{log}\n{}", String::from_utf8_lossy(&out.stderr));
+    // An ASDU line ends with the time since its step.
     for expected in ["ACTIVATED", "ASDU 1 20 0 1 100 1", "ASDU 100 10 0 1 0 1", "ASDU 45 10 0 1 5000 1"] {
-        assert!(log.lines().any(|l| l == expected), "{log}");
+        assert!(log.lines().any(|l| l.strip_prefix(expected).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))), "{log}");
     }
     assert_eq!(commands.load(Ordering::Relaxed), 1);
     verified(&events.lock().unwrap(), protocol);

@@ -76,8 +76,11 @@ mod error;
 mod link;
 mod value;
 
-pub use command::{Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Decision, Parameter, ParameterRequest, Phase, RefuseCommands};
-pub use controlled::{ConnectionId, ControlledStation, GroupId, Output, ServerConfig, ServerEvent};
+pub use command::{
+    Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Decision, OperationId, Parameter, ParameterRequest, Phase, RefuseCommands,
+    TerminateError,
+};
+pub use controlled::{ConnectionId, ControlledStation, GroupId, MAX_PENDING_COMMANDS, Output, ServerConfig, ServerEvent};
 pub use controlling::{ClientConfig, ControllingStation, Event, Progress, RequestId};
 pub use database::{CommandOptions, Database, PointEntry, PointOptions, PointSource, UpdateError};
 pub use error::{Awaiting, Error};
