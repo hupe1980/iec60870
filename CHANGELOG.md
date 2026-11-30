@@ -5,7 +5,9 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
-## Unreleased
+## 0.3.0 — 2026-11-30
+
+A reconnecting Tokio controlling station, long-running commands, the live command client and CP56Time2a time zones.
 
 ### Added
 
@@ -18,6 +20,7 @@ break the API. A change to what goes on the wire is marked ⚠.
 
 - `Client::builder()` configures blocking, Tokio and supervised stations alike. Its terminals are `connect`, `connect_async` and `session`, and `.tls(server_name, config)` enables IEC 62351-3. Removed: `AsyncClient::connect_with`, `AsyncClient::connect_tls_with` and `ClientBuilder::connect_tls`. `ClientBuilder::clock` now requires `Sync`.
 - `Decision` gains `Pending` and `CommandRequest` gains `operation`, which breaks exhaustive matches and struct literals.
+- Double and step commands print their value like monitored points: `double ON`, `step HIGHER`.
 - `PointOptions` and `CommandOptions` setters are no longer `#[must_use]`, so `db.insert(..).time_format(..);` compiles under `-D warnings`.
 
 ## 0.2.0 — 2026-11-23

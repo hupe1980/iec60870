@@ -10,7 +10,7 @@ conformance_report = true
 
 Search by case ID, role, procedure or test name. The Role column identifies which side of the protocol the procedure describes. Use the evidence columns to see which implementations were exercised. The Wireshark column identifies checks of the encoded fields. The lib60870-C column identifies exchanges with an independent peer. The Gap column records missing evidence, including procedures that still need a physical outstation.
 
-The case IDs belong to this project. Formal IEC test-suite mapping and laboratory certification are pending.
+The case IDs belong to this project. They are not IEC test-suite case numbers, and the stack is not laboratory-certified.
 
 The [interoperability statement](@/docs/pics.md) lists what each station reports for an individual ASDU type and the defaults used to configure a peer.
 
