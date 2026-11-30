@@ -45,7 +45,7 @@
 //! | `cs101` | FT 1.2 link |
 //! | `serial` | Blocking serial port for IEC 101 |
 //! | `tls` | IEC 104 over mutually authenticated TLS |
-//! | `tokio` | Async adapters for the enabled links |
+//! | `tokio` | Tokio clients and servers, and the reconnecting `Session` |
 //! | `file-transfer` | Station file transfers and in-memory record storage |
 //! | `file-store-fs` | Directory-backed record storage |
 //! | `cli` | Frame and capture inspection, station simulator and IEC 104 client |

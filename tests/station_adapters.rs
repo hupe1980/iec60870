@@ -14,11 +14,11 @@ const CA: CommonAddress = CommonAddress(1);
 
 fn database() -> Database {
     let mut db = Database::new();
-    let _ = db.insert(CA, Ioa(100), false);
-    let _ = db.insert(CA, Ioa(200), 21.5f32).group(1);
-    let _ = db.insert(CA, Ioa(300), BinaryCounterReading::new(42));
-    let _ = db.command(CA, Ioa(5000), CommandKind::Single);
-    let _ = db.command(CA, Ioa(5001), CommandKind::Scaled).mode(CommandMode::Direct);
+    db.insert(CA, Ioa(100), false);
+    db.insert(CA, Ioa(200), 21.5f32).group(1);
+    db.insert(CA, Ioa(300), BinaryCounterReading::new(42));
+    db.command(CA, Ioa(5000), CommandKind::Single);
+    db.command(CA, Ioa(5001), CommandKind::Scaled).mode(CommandMode::Direct);
     db
 }
 

@@ -25,6 +25,19 @@ cargo run --locked --example client
 
 A general interrogation asks the outstation for its current values. In the response `CA 1 IOA 200 = 21.5`, common address 1 identifies the station and information object address 200 identifies the point.
 
+## Stay connected with Tokio
+
+```rust
+let (session, mut events) = iec60870::Session::builder("10.0.0.5:2404")
+    .interrogate(CommonAddress(1))
+    .spawn();
+while let Some(event) = events.next().await {
+    println!("{event}");
+}
+```
+
+The session interrogates on every connect and reconnects with backoff. Any clone of `session` can send reads and commands. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
+
 ## Encode and decode a measurement
 
 ```rust
@@ -58,7 +71,7 @@ With the simulator running, open another terminal and run `iec60870 client 127.0
 | `std`, `cs104` (defaults) | System clock, IEC 104 link and blocking TCP stations |
 | `cs101` | Balanced and unbalanced FT 1.2 serial link state machines |
 | `serial` | Blocking serial port adapter for IEC 101 |
-| `tokio` | Async adapters for enabled transports |
+| `tokio` | Tokio clients, servers and the reconnecting `Session` |
 | `tls` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/) |
 | `file-transfer` | Station file listings, downloads and an in-memory record store |
 | `file-store-fs` | Directory-backed [file store](https://hupe1980.github.io/iec60870/docs/file-stores/) |

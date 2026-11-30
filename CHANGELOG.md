@@ -9,7 +9,14 @@ break the API. A change to what goes on the wire is marked ⚠.
 
 ### Added
 
+- `Session` (feature `tokio`) is a controlling station that stays connected. It interrogates on every start and optionally on a period, and reconnects with exponential `Backoff`. It reports link state and points on one bounded `SessionEvents` stream, which also implements `futures_core::Stream`. Cloneable handles send requests. A request fails while the session is disconnected and is never sent on a later connection.
+- `TimeZone` converts CP56Time2a to and from UTC as UTC, a fixed offset, or CET/CEST, where the SU flag selects the offset. `TimeZone::clock` makes a station publish local time.
 - ⚠ A command handler can answer `Decision::Pending`: the station sends ACTCON at once and ACTTERM, positive or negative, when the application calls `terminate(request.operation, success)`; a command whose connection closes first is reported as `ServerEvent::CommandAbandoned` and never terminated (at most 16 pending per connection).
+
+### Changed
+
+- `Client::builder()` configures blocking, Tokio and supervised stations alike. Its terminals are `connect`, `connect_async` and `session`, and `.tls(server_name, config)` enables IEC 62351-3. Removed: `AsyncClient::connect_with`, `AsyncClient::connect_tls_with` and `ClientBuilder::connect_tls`. `ClientBuilder::clock` now requires `Sync`.
+- `PointOptions` and `CommandOptions` setters are no longer `#[must_use]`, so `db.insert(..).time_format(..);` compiles under `-D warnings`.
 
 ## 0.2.0 — 2026-11-23
 

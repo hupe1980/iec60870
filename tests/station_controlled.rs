@@ -632,7 +632,7 @@ fn a_gi_while_a_gi_is_in_progress_is_refused() {
 #[test]
 fn broadcast_gi_answers_every_common_address() {
     let mut db = database();
-    let _ = db.insert(CommonAddress(2), Ioa(1), true);
+    db.insert(CommonAddress(2), Ioa(1), true);
     let mut rig = Rig::new(db, ServerConfig { end_of_initialization: None, ..ServerConfig::default() });
     let m = rig.connect(GroupId(0));
     rig.start(m);
@@ -718,8 +718,8 @@ fn end_of_initialisation_comes_first_after_start() {
 #[test]
 fn spontaneous_events_carry_the_clock_time_in_the_configured_format() {
     let mut db = database();
-    let _ = db.insert(CA, Ioa(400), 0i16).time_format(TimeFormat::None);
-    let _ = db.insert(CA, Ioa(401), false).spontaneous(false);
+    db.insert(CA, Ioa(400), 0i16).time_format(TimeFormat::None);
+    db.insert(CA, Ioa(401), false).spontaneous(false);
     let mut rig = Rig::new(db, ServerConfig { end_of_initialization: None, ..ServerConfig::default() });
     let m = rig.connect(GroupId(0));
     rig.start(m);
@@ -782,8 +782,8 @@ fn an_update_storm_beyond_the_buffer_reports_the_loss_and_keeps_the_newest() {
 #[test]
 fn cyclic_and_background_points_are_sent_periodically() {
     let mut db = Database::new();
-    let _ = db.insert(CA, Ioa(1), 1.0f32).cyclic(true).spontaneous(false);
-    let _ = db.insert(CA, Ioa(2), 2i16).background(true).spontaneous(false);
+    db.insert(CA, Ioa(1), 1.0f32).cyclic(true).spontaneous(false);
+    db.insert(CA, Ioa(2), 2i16).background(true).spontaneous(false);
     let config = ServerConfig {
         cyclic_period: Duration::from_secs(5),
         background_period: Some(Duration::from_secs(30)),
@@ -949,8 +949,8 @@ fn a_class_queued_link_acknowledges_per_class_and_unconfirmed_events_are_sent_ag
     use iec60870::station::{Class, ControlledStation, LinkEvent};
     use polled::{PolledLink, Wire};
     let mut db = Database::new();
-    let _ = db.insert(CA, Ioa(1), 0i16);
-    let _ = db.insert(CA, Ioa(2), 0.0f32).cyclic(true).spontaneous(false);
+    db.insert(CA, Ioa(1), 0i16);
+    db.insert(CA, Ioa(2), 0.0f32).cyclic(true).spontaneous(false);
     let config = ServerConfig { end_of_initialization: None, cyclic_period: Duration::from_secs(1), ..ServerConfig::default() };
     let mut st: ControlledStation<PolledLink> = ControlledStation::new(db, config, station_support::clock);
     let wire = Wire::default();
