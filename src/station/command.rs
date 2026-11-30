@@ -207,11 +207,12 @@ impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Single(c) => write!(f, "single {}", if c.state() { "ON" } else { "OFF" }),
-            Command::Double(c) => write!(f, "double {:?}", c.state()),
-            Command::Step(c) => match c.direction() {
-                Some(d) => write!(f, "step {d:?}"),
-                None => f.write_str("step (invalid direction)"),
-            },
+            Command::Double(c) => write!(f, "double {}", c.state()),
+            Command::Step(c) => f.write_str(match c.direction() {
+                Some(StepDirection::Higher) => "step HIGHER",
+                Some(StepDirection::Lower) => "step LOWER",
+                None => "step (invalid direction)",
+            }),
             Command::Normalized(c) => write!(f, "set point {}", c.value.to_f32()),
             Command::Scaled(c) => write!(f, "set point {}", c.value),
             Command::Float(c) => write!(f, "set point {}", c.value),

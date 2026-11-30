@@ -156,7 +156,7 @@ To check how a configured point will respond, run:
 
 ```sh
 iec60870 sim --demo --preview 5002 step up
-# Preview CA 1 IOA 5002 step Higher (sbo): accepted, status IOA 110: step 5 → step 6
+# Preview CA 1 IOA 5002 step HIGHER (sbo): accepted, status IOA 110: step 5 → step 6
 ```
 
 Use `--points FILE` for your own TOML image and `--ca N` to select a station (default 1). Each invocation starts from the file’s initial values. It opens no socket and writes no changes. Address 65535 is reserved for broadcast and cannot identify a simulator station.
@@ -241,10 +241,10 @@ With `--json`, success produces one record, for example `{"kind":"done","action"
 
 ```sh
 iec60870 client 127.0.0.1 cmd 5000 double off
-# iec60870: sending C_DC_NA_1 (46) double Off to CA 1 IOA 5000, select-before-operate   (stderr)
-# CA 1 IOA 5000 double Off: selected after 0.001 s
-# CA 1 IOA 5000 double Off: confirmed after 0.001 s
-# CA 1 IOA 5000 double Off: terminated after 0.001 s
+# iec60870: sending C_DC_NA_1 (46) double OFF to CA 1 IOA 5000, select-before-operate   (stderr)
+# CA 1 IOA 5000 double OFF: selected after 0.001 s
+# CA 1 IOA 5000 double OFF: confirmed after 0.001 s
+# CA 1 IOA 5000 double OFF: terminated after 0.001 s
 iec60870 client 127.0.0.1 cmd 6000 setpoint -1.5 --direct
 iec60870 client 127.0.0.1 cmd 5002 step up --direct --time
 ```
@@ -254,7 +254,7 @@ iec60870 client 127.0.0.1 cmd 5002 step up --direct --time
 | `--direct` | Execute without a select. `bits` is always direct. |
 | `--time` | Send the time-tagged type (58–64) with the host's UTC time. |
 
-The default is select-before-operate. The client validates the value, then announces the type, command, address and mode on stderr before it connects. It prints one line per step: `selected`, `confirmed` and `terminated`. A direct command has no `selected` step. With `--json`, each step is a record such as `{"kind":"step","action":"cmd","ca":1,"ioa":5000,"command":"double Off","type_id":46,"mode":"sbo","step":"terminated","seconds":0.001}`.
+The default is select-before-operate. The client validates the value, then announces the type, command, address and mode on stderr before it connects. It prints one line per step: `selected`, `confirmed` and `terminated`. A direct command has no `selected` step. With `--json`, each step is a record such as `{"kind":"step","action":"cmd","ca":1,"ioa":5000,"command":"double OFF","type_id":46,"mode":"sbo","step":"terminated","seconds":0.001}`.
 
 A negative confirmation prints a `refused` step with the cause (`cause` and `cause_name` in JSON) and exits with status 3. A value that does not parse for its kind, a broadcast address or an address beyond the field width exits with status 2 before connecting. A connection failure or a missing confirmation or termination within `--timeout` exits with status 4. The command does not prompt, and it supports mutual TLS.
 
