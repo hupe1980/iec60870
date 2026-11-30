@@ -137,7 +137,11 @@ fn event(out: &mut impl Write, e: &ServerEvent, peer: Option<SocketAddr>, json_o
             } else {
                 "execute"
             };
-            let decision = if *decision == Decision::Accept { "accepted" } else { "refused" };
+            let decision = match decision {
+                Decision::Accept => "accepted",
+                Decision::Pending => "pending",
+                Decision::Refuse => "refused",
+            };
             let record = json!({"kind":"command","conn":r.connection.0,"peer":peer,"ca":r.common_address.0,"ioa":r.ioa.0,"phase":phase,"command":r.command.to_string(),"decision":decision});
             return log(
                 out,

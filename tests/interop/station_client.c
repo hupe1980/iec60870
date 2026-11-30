@@ -9,7 +9,10 @@
  *
  * The outstation is expected to serve CA 1 with the command points of tests/interop_station.rs.
  * Prints one line per event on stdout:
- *   CONNECTED | ACTIVATED | STEP <name> | ASDU <type> <cot> <negative> <ca> <ioa> <count> | EXIT | FAILED
+ *   CONNECTED | ACTIVATED | STEP <name> | ASDU <type> <cot> <negative> <ca> <ioa> <count> <ms> | EXIT | FAILED
+ * where <ms> is the time since the last STEP. With TEST_PENDING set it runs only the deferred
+ * termination steps (commands the outstation's handler answers as pending), then closes the
+ * connection with one command still pending.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -34,6 +37,7 @@ static void await_completion(atomic_bool *flag)
 #include "hal_time.h"
 
 static volatile bool active = false;
+static atomic_llong step_ms;
 static atomic_bool directory_complete;
 static atomic_int file_stage;
 static bool await_stage(int stage) {
@@ -92,8 +96,8 @@ asdu_handler(void* parameter, int address, CS101_ASDU asdu)
         }
         InformationObject_destroy(io);
     }
-    printf("ASDU %d %d %d %d %d %d\n", (int)CS101_ASDU_getTypeID(asdu), (int)CS101_ASDU_getCOT(asdu), CS101_ASDU_isNegative(asdu) ? 1 : 0,
-           CS101_ASDU_getCA(asdu), ioa, CS101_ASDU_getNumberOfElements(asdu));
+    printf("ASDU %d %d %d %d %d %d %lld\n", (int)CS101_ASDU_getTypeID(asdu), (int)CS101_ASDU_getCOT(asdu), CS101_ASDU_isNegative(asdu) ? 1 : 0,
+           CS101_ASDU_getCA(asdu), ioa, CS101_ASDU_getNumberOfElements(asdu), (long long)Hal_getTimeInMs() - atomic_load(&step_ms));
     fflush(stdout);
 #ifdef INTEROP_TLS
     if (!CS101_ASDU_isNegative(asdu) && CS101_ASDU_getCOT(asdu) == CS101_COT_ACTIVATION_TERMINATION) {
@@ -116,6 +120,7 @@ connection_handler(void* parameter, CS104_Connection con, CS104_ConnectionEvent 
 static void
 step(const char* name)
 {
+    atomic_store(&step_ms, (long long)Hal_getTimeInMs());
     printf("STEP %s\n", name);
     fflush(stdout);
 }
@@ -189,6 +194,25 @@ main(int argc, char** argv)
     }
     puts("ACTIVATED");
     settle();
+
+#ifndef INTEROP_TLS
+    if (getenv("TEST_PENDING")) {
+        /* The outstation terminates the first two after a delay, positively then negatively. */
+        step("pending-positive");
+        command(con, (InformationObject)DoubleCommand_create(NULL, 5001, 2, false, 0));
+        Thread_sleep(1100);
+        step("pending-negative");
+        command(con, (InformationObject)SetpointCommandScaled_create(NULL, 5004, 1234, false, 0));
+        Thread_sleep(1100);
+        /* Closed while pending: the outstation must never terminate it. */
+        step("pending-abandoned");
+        command(con, (InformationObject)SingleCommand_create(NULL, 5000, true, false, 0));
+        step("end");
+        CS104_Connection_destroy(con);
+        puts("EXIT");
+        return 0;
+    }
+#endif
 
     step("gi");
     CS104_Connection_sendInterrogationCommand(con, CS101_COT_ACTIVATION, 1, IEC60870_QOI_STATION);

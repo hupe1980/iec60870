@@ -69,3 +69,26 @@ handle.shutdown();
 Keep the point addresses and kinds fixed while serving. Fetch slow upstream data outside the station thread. Submit readings through the handle so the station timestamps each update and queues spontaneous events. For a custom source, implement ordered enumeration and lookup against the same local process image.
 
 A server command handler can use `handle.peer(request.connection)` to include the remote socket address in its audit log. Blocking and Tokio handles both return `Option<SocketAddr>`. Use `ServerHandle::next_event_with_peer` when a blocking event consumer also needs the address after disconnection.
+
+## Long-running commands
+
+A handler that answers `Decision::Pending` gets ACTCON sent at once. The station sends ACTTERM when the application calls `terminate(request.operation, success)` on the server handle, or on `ControlledStation` without I/O. Pass `false` to send a negative termination. A successful termination asks the handler's `feedback` first.
+
+```rust
+use iec60870::{Server, prelude::*};
+use std::sync::mpsc;
+
+let mut db = Database::new();
+db.command(CommonAddress(1), Ioa(5000), CommandKind::Double);
+let (tx, operations) = mpsc::channel();
+let handle = Server::bind("127.0.0.1:0", db)?.spawn(move |r: &CommandRequest| {
+    let _ = tx.send(r.operation);
+    Decision::Pending
+})?;
+for operation in operations {
+    // ... the breaker reports its end position ...
+    handle.terminate(operation, true)?;
+}
+```
+
+Each operation terminates once. If its connection closes first, the station emits `ServerEvent::CommandAbandoned`, and a later `terminate` fails with `TerminateError::Abandoned` without sending anything. A connection can have at most `MAX_PENDING_COMMANDS` (16) pending executes. The station refuses further executes on that connection without calling the handler.

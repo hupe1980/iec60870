@@ -255,3 +255,88 @@ fn slow_event_observer_gets_exact_loss_and_keeps_peer_after_close() {
     }
     handle.shutdown();
 }
+
+/// A handler that answers every execute `Decision::Pending` and hands its operation over.
+fn deferring(tx: tokio::sync::mpsc::UnboundedSender<iec60870::station::OperationId>) -> impl CommandHandler + Send + 'static {
+    move |r: &CommandRequest| {
+        tx.send(r.operation).unwrap();
+        Decision::Pending
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_command_terminates_later_through_the_async_server_handle() {
+    use iec60870::station::TerminateError;
+    let server = AsyncServer::bind("127.0.0.1:0", database()).await.unwrap();
+    let addr = server.local_addr();
+    let handle = server.handle();
+    let (tx, mut operations) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(server.run(deferring(tx)));
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    client.start().await.unwrap();
+
+    // ACTCON at once, ACTTERM only when the application terminates the operation.
+    let mut steps = client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap();
+    assert_eq!(format!("{:?}", steps.next().await.unwrap().unwrap()), "Confirmed");
+    let op = operations.recv().await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), steps.next()).await;
+    assert!(early.is_err(), "no termination before terminate: {early:?}");
+    handle.terminate(op, true).unwrap();
+    assert_eq!(format!("{:?}", steps.next().await.unwrap().unwrap()), "Completed");
+    assert_eq!(handle.terminate(op, true), Err(TerminateError::NotPending(op)), "exactly once");
+
+    // A negative termination fails the command at the master.
+    let command = client.command(CA, Ioa(5001), Command::setpoint_scaled(8)).unwrap();
+    let h = handle.clone();
+    let terminate = tokio::spawn(async move {
+        let op = operations.recv().await.unwrap();
+        h.terminate(op, false).unwrap();
+        operations
+    });
+    match command.wait().await {
+        Err(Error::Negative { cot }) => assert_eq!((cot.cause, cot.negative), (Cause::ACTIVATION_TERMINATION, true)),
+        other => panic!("{other:?}"),
+    }
+    let mut operations = terminate.await.unwrap();
+
+    // The master goes away while the command is pending: abandoned, and never terminated.
+    let confirmed = client.command(CA, Ioa(5001), Command::setpoint_scaled(9)).unwrap().next().await;
+    assert_eq!(format!("{:?}", confirmed.unwrap().unwrap()), "Confirmed");
+    let op = operations.recv().await.unwrap();
+    drop(client);
+    let mut abandoned = false;
+    while let Some(e) = handle.next_event(Duration::from_secs(3)).await {
+        if let ServerEvent::CommandAbandoned { request } = e {
+            assert_eq!(request.operation, op);
+            abandoned = true;
+            break;
+        }
+    }
+    assert!(abandoned);
+    assert_eq!(handle.terminate(op, true), Err(TerminateError::Abandoned(op)));
+    handle.shutdown();
+}
+
+#[test]
+fn a_pending_command_terminates_later_through_the_blocking_server_handle() {
+    let server = Server::bind("127.0.0.1:0", database()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (tx, mut operations) = tokio::sync::mpsc::unbounded_channel();
+    let handle = server.spawn(deferring(tx)).unwrap();
+    let terminator = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let op = operations.blocking_recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            handle.terminate(op, true).unwrap();
+        })
+    };
+    let mut client = Client::connect(addr).unwrap();
+    client.start().unwrap();
+    let started = std::time::Instant::now();
+    let steps: Vec<_> = client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap().map(|s| format!("{:?}", s.unwrap())).collect();
+    assert_eq!(steps, ["Confirmed", "Completed"]);
+    assert!(started.elapsed() >= Duration::from_millis(200), "the termination waited for the application");
+    terminator.join().unwrap();
+    handle.shutdown();
+}

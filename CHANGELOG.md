@@ -5,6 +5,12 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## Unreleased
+
+### Added
+
+- ⚠ A command handler can answer `Decision::Pending`: the station sends ACTCON at once and ACTTERM, positive or negative, when the application calls `terminate(request.operation, success)`; a command whose connection closes first is reported as `ServerEvent::CommandAbandoned` and never terminated (at most 16 pending per connection).
+
 ## 0.2.0 — 2026-11-23
 
 First implementation release. It includes the shared ASDU codec, IEC 101 and 104 station support, and the command-line tools.

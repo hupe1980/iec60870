@@ -585,6 +585,12 @@ impl AsyncServerHandle {
         self.shared.lock().station.database().value(ca, ioa)
     }
 
+    /// Terminates a [pending](crate::Decision::Pending) execute, positively when `success`,
+    /// on its own connection: as [`ServerHandle::terminate`](crate::ServerHandle::terminate).
+    pub fn terminate(&self, operation: crate::station::OperationId, success: bool) -> Result<(), crate::station::TerminateError> {
+        self.shared.terminate(operation, success)
+    }
+
     /// The next station event, waiting at most `max_wait`.
     ///
     /// Every command the station decided is a [`ServerEvent::CommandDecision`], so a test can

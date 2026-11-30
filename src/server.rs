@@ -17,7 +17,8 @@ use std::vec::Vec;
 use crate::client::{BoxedClock, system_clock};
 use crate::cs104::{self, Cs104Link, Role};
 use crate::station::{
-    CommandHandler, ConnectionId, ControlledStation, GroupId, Output, RefuseCommands, ServerConfig, ServerEvent, UpdateError, Value, ValueKind,
+    CommandHandler, ConnectionId, ControlledStation, GroupId, OperationId, Output, RefuseCommands, ServerConfig, ServerEvent, TerminateError, UpdateError,
+    Value, ValueKind,
 };
 use crate::time::{Clock, Cp56Time2a, Instant};
 use crate::types::{CommonAddress, Ioa};
@@ -58,8 +59,11 @@ std::thread_local! {
     static HOLDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// An update made from inside a command handler, applied when the handler returns.
-pub(crate) type Deferred = (CommonAddress, Ioa, Value, Option<Cp56Time2a>);
+/// An update or termination made from inside a command handler, applied when it returns.
+pub(crate) enum Deferred {
+    Update(CommonAddress, Ioa, Value, Option<Cp56Time2a>),
+    Terminate(OperationId, bool),
+}
 
 pub(crate) struct State {
     pub(crate) station: ControlledStation<Cs104Link>,
@@ -89,7 +93,7 @@ impl State {
                 Output::Deadline(at) => self.deadline = Some(at),
                 Output::Event(event) => {
                     let id = match &event {
-                        ServerEvent::CommandDecision { request, .. } => Some(&request.connection),
+                        ServerEvent::CommandDecision { request, .. } | ServerEvent::CommandAbandoned { request } => Some(&request.connection),
                         ServerEvent::Started(id)
                         | ServerEvent::Stopped(id)
                         | ServerEvent::Disconnected { connection: id, .. }
@@ -168,15 +172,24 @@ impl Shared {
         HOLDING.set(true);
         let r = f(&mut state, now);
         HOLDING.set(false);
-        let deferred = std::mem::take(&mut *self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        if !deferred.is_empty() {
-            for (ca, ioa, value, time) in deferred {
-                let _ = match time {
-                    Some(t) => state.station.update_at(ca, ioa, value, t),
-                    None => state.station.update(ca, ioa, value),
-                };
+        // A deferred termination asks the handler for feedback, which may defer more.
+        loop {
+            let deferred = std::mem::take(&mut *self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if deferred.is_empty() {
+                break;
             }
-            state.station.handle_timeout(now);
+            let State { station, handler, .. } = &mut *state;
+            HOLDING.set(true);
+            for deferred in deferred {
+                // Errors of deferred calls have no caller left to report to.
+                match deferred {
+                    Deferred::Update(ca, ioa, value, Some(t)) => drop(station.update_at(ca, ioa, value, t)),
+                    Deferred::Update(ca, ioa, value, None) => drop(station.update(ca, ioa, value)),
+                    Deferred::Terminate(operation, success) => drop(station.terminate(operation, success, &mut **handler)),
+                }
+            }
+            HOLDING.set(false);
+            station.handle_timeout(now);
         }
         let mut writers = self.writers();
         let had_events = state.events.len();
@@ -196,7 +209,7 @@ impl Shared {
     pub(crate) fn apply(&self, ca: CommonAddress, ioa: Ioa, value: Value, time: Option<Cp56Time2a>) -> Result<(), UpdateError> {
         check_kind(&self.kinds, ca, ioa, &value)?;
         if HOLDING.get() {
-            self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((ca, ioa, value, time));
+            self.defer(Deferred::Update(ca, ioa, value, time));
             return Ok(());
         }
         self.with(|state, now| {
@@ -207,6 +220,25 @@ impl Shared {
             state.station.handle_timeout(now);
             r
         })
+    }
+
+    /// A termination from a handle: deferred when called from inside a command handler (its
+    /// error is then lost), else applied and sent at once.
+    pub(crate) fn terminate(&self, operation: OperationId, success: bool) -> Result<(), TerminateError> {
+        if HOLDING.get() {
+            self.defer(Deferred::Terminate(operation, success));
+            return Ok(());
+        }
+        self.with(|state, now| {
+            let State { station, handler, .. } = state;
+            let r = station.terminate(operation, success, &mut **handler);
+            station.handle_timeout(now);
+            r
+        })
+    }
+
+    fn defer(&self, deferred: Deferred) {
+        self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(deferred);
     }
 
     /// Closes every connection.
@@ -537,6 +569,37 @@ impl ServerHandle {
 
     fn apply(&self, ca: CommonAddress, ioa: Ioa, value: Value, time: Option<Cp56Time2a>) -> Result<(), UpdateError> {
         self.shared.apply(ca, ioa, value, time)
+    }
+
+    /// Terminates an execute the handler answered [`Decision::Pending`](crate::Decision::Pending),
+    /// positively when `success`: see [`ControlledStation::terminate`]. The termination is sent
+    /// at once on the execute's own connection; if that connection has closed, nothing is sent
+    /// and the result is [`TerminateError::Abandoned`].
+    ///
+    /// Called from inside the command handler, it is applied when the handler returns and
+    /// always returns `Ok`.
+    ///
+    /// ```no_run
+    /// use std::sync::mpsc;
+    /// use iec60870::prelude::*;
+    ///
+    /// let mut db = Database::new();
+    /// db.command(CommonAddress(1), Ioa(5000), CommandKind::Double);
+    /// let (tx, operations) = mpsc::channel();
+    /// let handle = iec60870::Server::bind("0.0.0.0:2404", db)?.spawn(move |r: &CommandRequest| {
+    ///     let _ = tx.send(r.operation); // ACTCON now
+    ///     Decision::Pending
+    /// })?;
+    /// for operation in operations {
+    ///     std::thread::sleep(std::time::Duration::from_secs(3)); // the breaker travels
+    ///     if let Err(e) = handle.terminate(operation, true) { // ACTTERM
+    ///         eprintln!("{e}");
+    ///     }
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn terminate(&self, operation: OperationId, success: bool) -> Result<(), TerminateError> {
+        self.shared.terminate(operation, success)
     }
 
     /// The current value of a point.

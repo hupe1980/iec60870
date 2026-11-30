@@ -7,7 +7,7 @@ mod station_support;
 use std::time::Duration;
 
 use iec60870::prelude::*;
-use iec60870::station::{GroupId, Parameter, ServerConfig, ServerEvent};
+use iec60870::station::{GroupId, MAX_PENDING_COMMANDS, OperationId, Parameter, ServerConfig, ServerEvent, TerminateError, UpdateError};
 use station_support::{BASE_MS, Rig, database, points};
 
 const CA: CommonAddress = CommonAddress(1);
@@ -204,6 +204,158 @@ fn time_tagged_commands_pass_their_time_to_the_handler() {
     rig.send(0, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(5001), DoubleCommand::off()).at(t)));
     assert_eq!(rig.causes(0), [(TypeId::C_DC_TA_1, ACTCON, false), (TypeId::C_DC_TA_1, ACTTERM, false)]);
     assert_eq!(rig.handler.executes[0].time, Some(t));
+}
+
+// ---- deferred termination: Decision::Pending ------------------------------------------------
+
+fn pending_rig() -> Rig {
+    let mut rig = started();
+    rig.handler.pending = true;
+    rig
+}
+
+/// Sends a direct double command to IOA 5001 and returns its operation.
+fn execute_pending(rig: &mut Rig, m: usize) -> OperationId {
+    rig.send(m, &act(5001, DoubleCommand::on()));
+    rig.handler.executes.last().unwrap().operation
+}
+
+#[test]
+fn a_pending_execute_is_confirmed_at_once_and_terminated_when_the_application_says_so() {
+    let mut rig = pending_rig();
+    let op = execute_pending(&mut rig, 0);
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTCON, false)], "ACTCON only");
+    assert!(rig.events.iter().any(|e| matches!(e, ServerEvent::CommandDecision { decision: Decision::Pending, request, .. } if request.operation == op)));
+    assert_eq!(rig.station.pending_commands().map(|r| r.operation).collect::<Vec<_>>(), [op]);
+    rig.advance(Duration::from_secs(5));
+    assert!(rig.take(0).is_empty(), "no termination before the application terminates it");
+    rig.station.terminate(op, true, &mut rig.handler).unwrap();
+    rig.tick();
+    let term = rig.take(0);
+    assert_eq!(term.len(), 1);
+    assert_eq!((term[0].cot.cause, term[0].cot.negative), (Cause::ACTIVATION_TERMINATION, false));
+    assert!(matches!(&term[0].objects, Objects::DoubleCommand(o) if o[0].ioa == Ioa(5001) && o[0].element == DoubleCommand::on()), "the execute is mirrored");
+    assert_eq!(rig.station.pending_commands().count(), 0);
+}
+
+#[test]
+fn a_pending_execute_can_terminate_negatively() {
+    let mut rig = pending_rig();
+    let op = execute_pending(&mut rig, 0);
+    rig.take(0);
+    rig.station.terminate(op, false, &mut rig.handler).unwrap();
+    rig.tick();
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTTERM, true)]);
+}
+
+#[test]
+fn a_pending_execute_terminates_exactly_once() {
+    let mut rig = pending_rig();
+    let op = execute_pending(&mut rig, 0);
+    rig.take(0);
+    rig.station.terminate(op, true, &mut rig.handler).unwrap();
+    assert_eq!(rig.station.terminate(op, true, &mut rig.handler), Err(TerminateError::NotPending(op)));
+    assert_eq!(rig.station.terminate(op, false, &mut rig.handler), Err(TerminateError::NotPending(op)));
+    assert_eq!(rig.station.terminate(OperationId(9999), true, &mut rig.handler), Err(TerminateError::NotPending(OperationId(9999))));
+    rig.tick();
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTTERM, false)], "one termination");
+}
+
+#[test]
+fn feedback_of_a_pending_execute_applies_at_its_termination() {
+    let mut rig = pending_rig();
+    rig.handler.feedback = Some((Ioa(101), Value::from(DoublePointValue::On)));
+    let op = execute_pending(&mut rig, 0);
+    rig.take(0);
+    assert_eq!(rig.station.database().value(CA, Ioa(101)), Some(Value::from(DoublePointValue::Off)), "not yet");
+    rig.station.terminate(op, true, &mut rig.handler).unwrap();
+    rig.tick();
+    let out = rig.take(0);
+    assert_eq!(rig.station.database().value(CA, Ioa(101)), Some(Value::from(DoublePointValue::On)));
+    assert!(out.iter().any(|a| a.cot.cause == Cause::ACTIVATION_TERMINATION && !a.cot.negative));
+    assert!(points(&out).iter().any(|p| p.ioa == Ioa(101) && p.cause.cause == Cause::SPONTANEOUS));
+    // A failed feedback turns the termination negative; a negative one asks no feedback.
+    rig.handler.feedback = Some((Ioa(4242), Value::from(true)));
+    let op = execute_pending(&mut rig, 0);
+    rig.take(0);
+    assert!(matches!(rig.station.terminate(op, true, &mut rig.handler), Err(TerminateError::Feedback(UpdateError::UnknownPoint { .. }))));
+    rig.tick();
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTTERM, true)]);
+}
+
+#[test]
+fn a_pending_execute_is_abandoned_when_its_connection_closes_and_never_terminated_elsewhere() {
+    // Two connections of one redundancy group: the switch-over closes the first.
+    let mut rig = Rig::default_rig();
+    rig.handler.pending = true;
+    let a = rig.connect(GroupId(0));
+    let b = rig.connect(GroupId(0));
+    rig.start(a);
+    let op = execute_pending(&mut rig, a);
+    rig.take(a);
+    let id = rig.masters[a].id;
+    rig.start(b);
+    rig.take(b);
+    let abandoned =
+        rig.events.iter().position(|e| matches!(e, ServerEvent::CommandAbandoned { request } if request.operation == op && request.connection == id));
+    let disconnected = rig.events.iter().position(|e| matches!(e, ServerEvent::Disconnected { connection, .. } if *connection == id));
+    assert!(abandoned.unwrap() < disconnected.unwrap(), "{:?}", rig.events);
+    assert_eq!(rig.station.pending_commands().count(), 0);
+    // A late termination is refused and nothing goes out on any connection.
+    let wire = rig.wire.len();
+    assert_eq!(rig.station.terminate(op, true, &mut rig.handler), Err(TerminateError::Abandoned(op)));
+    rig.tick();
+    assert!(rig.take(b).is_empty() && rig.take(a).is_empty());
+    assert_eq!(rig.wire.len(), wire, "no octet transmitted");
+    // So too after the transport drops.
+    let op = execute_pending(&mut rig, b);
+    rig.take(b);
+    rig.station.handle_disconnect(rig.masters[b].id, rig.now);
+    rig.pump();
+    assert!(rig.events.iter().any(|e| matches!(e, ServerEvent::CommandAbandoned { request } if request.operation == op)));
+    assert_eq!(rig.station.terminate(op, false, &mut rig.handler), Err(TerminateError::Abandoned(op)));
+}
+
+#[test]
+fn a_connection_holds_at_most_max_pending_commands() {
+    let mut rig = pending_rig();
+    let ops: Vec<_> = (0..MAX_PENDING_COMMANDS).map(|_| execute_pending(&mut rig, 0)).collect();
+    assert!(rig.causes(0).iter().all(|c| *c == (TypeId::C_DC_NA_1, ACTCON, false)));
+    rig.send(0, &act(5001, DoubleCommand::on()));
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTCON, true)], "refused beyond the cap");
+    assert_eq!(rig.handler.executes.len(), MAX_PENDING_COMMANDS, "without asking the handler");
+    rig.station.terminate(ops[0], true, &mut rig.handler).unwrap();
+    execute_pending(&mut rig, 0);
+    assert_eq!(rig.handler.executes.len(), MAX_PENDING_COMMANDS + 1);
+}
+
+#[test]
+fn pending_outside_an_execute_is_a_refusal() {
+    struct Pending;
+    impl CommandHandler for Pending {
+        fn execute(&mut self, _: &CommandRequest) -> Decision {
+            Decision::Pending
+        }
+        fn select(&mut self, _: &CommandRequest) -> Decision {
+            Decision::Pending
+        }
+        fn counter_interrogation(&mut self, _: CommonAddress, _: CounterInterrogation) -> Decision {
+            Decision::Pending
+        }
+    }
+    let mut rig = started();
+    let id = rig.masters[0].id;
+    for asdu in [act(5000, SingleCommand::new(true).select()), act(0, CounterInterrogation::GENERAL)] {
+        let bytes = asdu.to_vec(&rig.profile).unwrap();
+        rig.masters[0].link.submit(&bytes, rig.now).unwrap();
+        while let Some(o) = rig.masters[0].link.poll_output() {
+            if let iec60870::driver::Output::Transmit(b) = o {
+                rig.station.handle_input(id, &b, rig.now, &mut Pending);
+            }
+        }
+        rig.pump();
+        assert_eq!(rig.causes(0).iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [(ACTCON, true)], "{asdu:?}");
+    }
 }
 
 // ---- negative confirmations COT 44–47 -------------------------------------------------------

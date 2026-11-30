@@ -7,6 +7,9 @@
 //!   select-before-operate (45–50 and 58–63), an unknown IOA, an execute that was never
 //!   selected, and reset process — each answer checked from lib60870-C's side, and each
 //!   command checked in this crate's handler.
+//! - lib60870-C's controlling station against commands this crate's handler answers as pending:
+//!   ACTCON at once, ACTTERM (positive and negative) when the application terminates them, and
+//!   none for a command still pending when the connection closes.
 //! - This crate's [`Client`] against lib60870-C's controlled station (`station_server.c`):
 //!   general interrogation, counter interrogation, read, clock synchronisation, a direct and a
 //!   select-before-operate command, a negative confirmation, a spontaneous event, a group
@@ -182,6 +185,81 @@ fn lib60870_client_runs_every_procedure_against_our_server() {
     assert!(executed.iter().all(|r| r.ioa.0 >= 5000 && r.ioa.0 <= 5006));
     assert_eq!(executed.iter().filter(|r| r.time.is_some()).count(), 13);
     println!("lib60870-C client: {} ASDUs received, {} commands executed", lines.iter().filter(|l| l.starts_with("ASDU")).count(), executed.len());
+    handle.shutdown();
+}
+
+/// The time since its step at which lib60870-C received an ASDU (the last field of its line).
+fn received_at(lines: &[String], name: &str, cot: u8) -> u64 {
+    let start = lines.iter().position(|l| l == &format!("STEP {name}")).unwrap();
+    let line = lines[start + 1..].iter().find(|l| parse(l).is_some_and(|s| s.cot == cot)).unwrap_or_else(|| panic!("no COT {cot} in {name}: {lines:?}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+/// Deferred termination against an independent peer: lib60870-C's controlling station sees ACTCON at
+/// once and ACTTERM (positive, then negative) only when the application terminates; a command
+/// still pending when lib60870-C closes is abandoned and never terminated.
+#[test]
+fn lib60870_client_sees_deferred_terminations_and_an_abandoned_command_is_never_terminated() {
+    use iec60870::station::{OperationId, ServerEvent, TerminateError};
+    const DELAY: Duration = Duration::from_millis(600);
+    let Some(image) = image() else { return };
+    let server = Server::bind(("0.0.0.0", 0), database()).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (tx, operations) = std::sync::mpsc::channel::<(Ioa, OperationId)>();
+    let handle = server
+        .spawn(move |r: &CommandRequest| {
+            tx.send((r.ioa, r.operation)).unwrap();
+            Decision::Pending
+        })
+        .unwrap();
+    let terminator = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            while let Ok((ioa, op)) = operations.recv_timeout(Duration::from_secs(30)) {
+                match ioa.0 {
+                    5001 | 5004 => {
+                        std::thread::sleep(DELAY);
+                        handle.terminate(op, ioa.0 == 5001).unwrap();
+                    }
+                    _ => return Some(op),
+                }
+            }
+            None
+        })
+    };
+
+    let host = if linux() { "127.0.0.1" } else { "host.docker.internal" };
+    let mut cmd = Process::new("docker");
+    cmd.args(["run", "--rm", "--init", "-e", "TEST_PENDING=1"]);
+    if linux() {
+        cmd.args(["--network", "host"]);
+    }
+    let out = cmd.arg(image).args(["station-client", "-h", host, "-p", &port.to_string()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    assert!(lines.iter().any(|l| l == "EXIT"), "lib60870-C client did not finish: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+
+    assert_eq!(causes(&step(&lines, "pending-positive")), [(46, 7, false), (46, 10, false)], "{text}");
+    assert_eq!(causes(&step(&lines, "pending-negative")), [(49, 7, false), (49, 10, true)], "{text}");
+    for name in ["pending-positive", "pending-negative"] {
+        let (con, term) = (received_at(&lines, name, 7), received_at(&lines, name, 10));
+        assert!(term >= con + 500, "{name}: ACTCON at {con} ms, ACTTERM at {term} ms");
+    }
+    assert_eq!(causes(&step(&lines, "pending-abandoned")), [(45, 7, false)], "never terminated: {text}");
+
+    // The connection closed with the single command pending: reported, and refused later.
+    let mut abandoned = None;
+    while let Some(e) = handle.next_event(Duration::from_secs(3)) {
+        if let ServerEvent::CommandAbandoned { request } = e {
+            abandoned = Some(request.operation);
+            break;
+        }
+    }
+    let pending = terminator.join().unwrap();
+    assert!(abandoned.is_some() && abandoned == pending, "{abandoned:?} {pending:?}");
+    let op = abandoned.unwrap();
+    assert_eq!(handle.terminate(op, true), Err(TerminateError::Abandoned(op)));
+    println!("lib60870-C client: ACTTERM {} ms after ACTCON", received_at(&lines, "pending-positive", 10) - received_at(&lines, "pending-positive", 7));
     handle.shutdown();
 }
 

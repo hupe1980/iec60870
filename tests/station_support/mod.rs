@@ -29,12 +29,19 @@ pub struct Recorder {
     pub counters: Vec<CounterInterrogation>,
     pub parameters: Vec<ParameterRequest>,
     pub refuse: bool,
+    /// Answer executes `Decision::Pending`.
+    pub pending: bool,
+    /// The feedback to give after a successful execute.
+    pub feedback: Option<(Ioa, Value)>,
 }
 
 impl CommandHandler for Recorder {
     fn execute(&mut self, r: &CommandRequest) -> Decision {
         self.executes.push(*r);
-        Decision::from(!self.refuse)
+        if self.pending { Decision::Pending } else { Decision::from(!self.refuse) }
+    }
+    fn feedback(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Option<(Ioa, Value)> {
+        self.feedback
     }
     fn select(&mut self, r: &CommandRequest) -> Decision {
         self.selects.push(*r);
