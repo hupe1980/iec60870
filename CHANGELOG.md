@@ -16,6 +16,7 @@ break the API. A change to what goes on the wire is marked ⚠.
 ### Changed
 
 - `Client::builder()` configures blocking, Tokio and supervised stations alike. Its terminals are `connect`, `connect_async` and `session`, and `.tls(server_name, config)` enables IEC 62351-3. Removed: `AsyncClient::connect_with`, `AsyncClient::connect_tls_with` and `ClientBuilder::connect_tls`. `ClientBuilder::clock` now requires `Sync`.
+- `Decision` gains `Pending` and `CommandRequest` gains `operation`, which breaks exhaustive matches and struct literals.
 - `PointOptions` and `CommandOptions` setters are no longer `#[must_use]`, so `db.insert(..).time_format(..);` compiles under `-D warnings`.
 
 ## 0.2.0 — 2026-11-23

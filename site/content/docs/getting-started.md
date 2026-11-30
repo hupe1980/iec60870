@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Inspect an ASDU and run a local IEC 104 interrogation."
+description = "Run a local IEC 104 interrogation, keep a Tokio session connected, and serve points."
 weight = 1
 +++
 

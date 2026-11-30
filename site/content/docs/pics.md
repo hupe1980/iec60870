@@ -12,7 +12,7 @@ The Protocol Implementation Conformance Statement (PICS) describes type and proc
 
 ## Procedure coverage
 
-Of 56 project cases, 37 have tests covering the case, 18 have partial coverage and 1 have no test. 28 include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).
+Of 56 project cases, 37 have tests covering the case, 18 have partial coverage and 1 has no test. 28 include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).
 
 <details>
 <summary>Test evidence by procedure</summary>

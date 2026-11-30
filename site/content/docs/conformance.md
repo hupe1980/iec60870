@@ -30,9 +30,7 @@ For field-by-field checks of packed status, protection events, parameter activat
 
 ## Review the packaged Rust API
 
-From a checkout, install the reviewer with `cargo install --locked cargo-semver-checks --version 0.51.0`, then run `scripts/review-release-api.sh 0.1.0`. The script prints the archive path, its SHA-256 digest and the published baseline. It checks the library with no optional features, default features and all features. Supply `--allow-dirty` to review local edits; use the archive digest to identify that exact build.
-
-The patch-level comparison reports incompatible changes even across a planned major version bump. Review those findings alongside the changelog. The published 0.1.0 baseline contains only a name reservation, so the first protocol implementation still needs a manual API review. CLI behavior and wire interoperability have separate test suites.
+Install the reviewer with `cargo install --locked cargo-semver-checks --version 0.51.0`, then run `scripts/review-release-api.sh 0.2.0` from a checkout. The script compares the library against the published release with no optional features, with default features and with all features. It prints the archive path and SHA-256 digest that identify the reviewed build. Pass `--allow-dirty` to review local edits. Before 1.0, a minor release may break the API; the changelog lists every break.
 
 ## Procedure coverage
 

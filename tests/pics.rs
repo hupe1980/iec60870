@@ -86,7 +86,20 @@ fn render() -> String {
     out.push_str("\nThe Protocol Implementation Conformance Statement (PICS) describes type and procedure support. The Protocol Implementation Extra Information for Testing (PIXIT) records the parameters to use when exercising that support.\n");
     out.push_str("\n## Procedure coverage\n\n");
     let coverage = cases::summary(cases::CASES);
-    writeln!(out, "Of {} project cases, {} have tests covering the case, {} have partial coverage and {} have no test. {} include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).", coverage.cases, coverage.covered, coverage.partial, coverage.uncovered, coverage.interop).unwrap();
+    let verb = |n: usize| if n == 1 { "has" } else { "have" };
+    writeln!(
+        out,
+        "Of {} project cases, {} {} tests covering the case, {} {} partial coverage and {} {} no test. {} include a lib60870-C peer. [Procedure evidence and gaps](@/docs/conformance.md).",
+        coverage.cases,
+        coverage.covered,
+        verb(coverage.covered),
+        coverage.partial,
+        verb(coverage.partial),
+        coverage.uncovered,
+        verb(coverage.uncovered),
+        coverage.interop
+    )
+    .unwrap();
     out.push_str("\n<details>\n<summary>Test evidence by procedure</summary>\n\n");
     for case in cases::CASES {
         writeln!(out, "- **{}** · {}", case.id, case.procedure).unwrap();

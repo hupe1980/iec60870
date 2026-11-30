@@ -26,6 +26,8 @@ let mut client = Client::connect_tls("127.0.0.1:19998", "rtu.example", &tls)?;
 client.start()?;
 ```
 
+For a Tokio service that stays connected, call `Client::builder().tls("rtu.example", tls).session("127.0.0.1:19998")`. A failed handshake counts as a failed connection attempt and never falls back to plain TCP.
+
 On the outstation, load its identity with `TlsServerConfig::from_pem_files` and pass it to `Server::builder().tls(config)` before binding. Set `on_event` before connecting or binding to record accepted and rejected handshakes. The built-in PEM configurations negotiate TLS 1.2 or 1.3 and require peer authentication.
 
 ## Tested interoperability

@@ -50,3 +50,6 @@ rustc-ice-*.txt
 /fuzz/corpus/
 /fuzz/artifacts/
 /site/public/
+
+# Bug reports and feature requests for external tools and crates, kept until they are filed or fixed.
+/FEEDBACK_*.md
