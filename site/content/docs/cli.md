@@ -66,6 +66,7 @@ failure, and 2 for usage errors.
 | `client` | `--ca`, `--timeout`, `--ca-width`, `--cot`, `--ioa`, `--profile` | Address a station, bound procedure waits or configure field widths. |
 | `client` | `--tls CA CERT KEY`, `--tls-server-name NAME` | Configure mutual TLS and the expected station identity. |
 | `client get` | `--output PATH`, `--max-bytes N` | Save a verified record to a new file and limit its size. |
+| `client cmd` | `--direct`, `--time` | Skip the select or send the time-tagged command type. |
 | `sim` | `--demo` or `--points FILE` | Choose the initial process image. |
 | `sim` | `--check`, `--preview IOA KIND VALUE` | Validate the image or predict one command offline. |
 | `sim` | `--bind`, `--seed` | Select a listening socket or reproduce simulated point changes. |
@@ -233,6 +234,29 @@ iec60870 client 127.0.0.1 --ca 1 clock
 The client samples the host's UTC wall clock and waits for the addressed station to confirm the request. Use this with stations configured for UTC. The simulator applies the offset to its own time tags. Its host clock stays unchanged.
 
 With `--json`, success produces one record, for example `{"kind":"done","action":"clock","ca":1,"seconds":0.002}`. A broadcast address exits with status 2 before connecting. A negative station reply exits with status 3. A connection or confirmation timeout exits with status 4.
+
+## Send a command
+
+`cmd IOA KIND VALUE` operates one command point. The kind is always explicit and the value grammar matches the [offline preview](#preview-a-simulator-command-offline). With the demo running:
+
+```sh
+iec60870 client 127.0.0.1 cmd 5000 double off
+# iec60870: sending C_DC_NA_1 (46) double Off to CA 1 IOA 5000, select-before-operate   (stderr)
+# CA 1 IOA 5000 double Off: selected after 0.001 s
+# CA 1 IOA 5000 double Off: confirmed after 0.001 s
+# CA 1 IOA 5000 double Off: terminated after 0.001 s
+iec60870 client 127.0.0.1 cmd 6000 setpoint -1.5 --direct
+iec60870 client 127.0.0.1 cmd 5002 step up --direct --time
+```
+
+| Option | Effect |
+|---|---|
+| `--direct` | Execute without a select. `bits` is always direct. |
+| `--time` | Send the time-tagged type (58–64) with the host's UTC time. |
+
+The default is select-before-operate. The client validates the value, then announces the type, command, address and mode on stderr before it connects. It prints one line per step: `selected`, `confirmed` and `terminated`. A direct command has no `selected` step. With `--json`, each step is a record such as `{"kind":"step","action":"cmd","ca":1,"ioa":5000,"command":"double Off","type_id":46,"mode":"sbo","step":"terminated","seconds":0.001}`.
+
+A negative confirmation prints a `refused` step with the cause (`cause` and `cause_name` in JSON) and exits with status 3. A value that does not parse for its kind, a broadcast address or an address beyond the field width exits with status 2 before connecting. A connection failure or a missing confirmation or termination within `--timeout` exits with status 4. The command does not prompt, and it supports mutual TLS.
 
 ## Capture from an interface
 

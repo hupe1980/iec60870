@@ -12,6 +12,7 @@ break the API. A change to what goes on the wire is marked ⚠.
 - `Session` (feature `tokio`) is a controlling station that stays connected. It interrogates on every start and optionally on a period, and reconnects with exponential `Backoff`. It reports link state and points on one bounded `SessionEvents` stream, which also implements `futures_core::Stream`. Cloneable handles send requests. A request fails while the session is disconnected and is never sent on a later connection.
 - `TimeZone` converts CP56Time2a to and from UTC as UTC, a fixed offset, or CET/CEST, where the SU flag selects the offset. `TimeZone::clock` makes a station publish local time.
 - ⚠ A command handler can answer `Decision::Pending`: the station sends ACTCON at once and ACTTERM, positive or negative, when the application calls `terminate(request.operation, success)`; a command whose connection closes first is reported as `ServerEvent::CommandAbandoned` and never terminated (at most 16 pending per connection).
+- `client cmd IOA KIND VALUE [--direct] [--time]` sends one command, select-before-operate by default, announcing it on stderr and reporting each step; a refusal exits 3.
 
 ### Changed
 

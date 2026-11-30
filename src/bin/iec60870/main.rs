@@ -39,7 +39,7 @@ enum Color {
 enum Action {
     /// Decode pasted hex or one record per line on stdin.
     Decode(Decode),
-    /// Read points, counters and files, watch changes, or synchronize a station clock.
+    /// Read points, counters and files, watch changes, send commands, or synchronize a station clock.
     Client(client::Options),
     /// Observe IEC 101 frames from a serial tap or binary pipe.
     SerialMonitor(serial_monitor::Options),

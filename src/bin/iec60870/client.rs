@@ -1,4 +1,4 @@
-//! IEC 104 station queries, clock synchronisation and point observation.
+//! IEC 104 station queries, commands, clock synchronisation and point observation.
 mod files;
 use super::{ProfileArgs, duration, render};
 use clap::{Args, Subcommand};
@@ -82,6 +82,22 @@ enum Action {
     },
     /// Synchronize one station to the current UTC time of this host.
     Clock,
+    /// Send one command, select-before-operate unless --direct.
+    Cmd {
+        #[arg(value_parser=clap::value_parser!(u32).range(0..=16777215))]
+        ioa: u32,
+        #[arg(value_parser=KINDS)]
+        kind: String,
+        /// on|off (single, double), up|down (step), f32 (setpoint), i16 (scaled), -1..1 (normalized), u32 or 0x… (bits).
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+        /// Execute directly without a select (bits is always direct).
+        #[arg(long)]
+        direct: bool,
+        /// Send the time-tagged type (58–64) with this host's UTC time.
+        #[arg(long)]
+        time: bool,
+    },
     /// Display live points in a terminal or stream changes to a pipe.
     Watch {
         #[arg(long)]
@@ -89,6 +105,44 @@ enum Action {
         #[arg(long="for",value_name="DURATION",value_parser=parse_duration)]
         limit: Option<Duration>,
     },
+}
+const KINDS: [&str; 7] = ["single", "double", "step", "setpoint", "scaled", "normalized", "bits"];
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+/// The command for an explicit kind and its strictly parsed value.
+pub(super) fn parse_command(kind: &str, value: &str) -> io::Result<Command> {
+    match kind {
+        "single" | "double" => {
+            let on = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err(invalid("single and double values must be on or off")),
+            };
+            Ok(if kind == "single" { Command::single(on) } else { Command::double(if on { DoublePointValue::On } else { DoublePointValue::Off }) })
+        }
+        "step" => match value {
+            "up" => Ok(Command::step(StepDirection::Higher)),
+            "down" => Ok(Command::step(StepDirection::Lower)),
+            _ => Err(invalid("step value must be up or down")),
+        },
+        "scaled" => value.parse().map(Command::setpoint_scaled).map_err(|_| invalid("scaled value must be an integer in -32768..32767")),
+        "setpoint" => {
+            value.parse::<f32>().ok().filter(|v| v.is_finite()).map(Command::setpoint_float).ok_or_else(|| invalid("setpoint value must be a finite f32"))
+        }
+        "normalized" => value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (-1.0..=1.0).contains(v))
+            .map(|v| Command::setpoint_normalized(Normalized::from_f32(v as f32)))
+            .ok_or_else(|| invalid("normalized value must be in -1..1")),
+        "bits" => {
+            let (digits, radix) = value.strip_prefix("0x").map_or((value, 10), |hex| (hex, 16));
+            let parsed = digits.as_bytes().first().is_some_and(u8::is_ascii_hexdigit).then(|| u32::from_str_radix(digits, radix).ok()).flatten();
+            parsed.map(Command::bitstring).ok_or_else(|| invalid("bits value must be an unsigned 32-bit decimal or 0x hexadecimal integer"))
+        }
+        _ => Err(invalid("command kind must be single, double, step, scaled, setpoint, normalized or bits")),
+    }
 }
 fn parse_duration(s: &str) -> Result<Duration, String> {
     duration(s).ok_or_else(|| "use a positive integer with ms, s or m (bare integers are seconds)".into())
@@ -179,6 +233,7 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
         if let Action::Get { max_bytes: Some(limit), .. } = options.action {
             cfg.files.max_length = limit;
         }
+        cfg.time_tagged_commands = matches!(options.action, Action::Cmd { time: true, .. });
         let builder = Client::builder().link(link).config(cfg);
         #[cfg(feature = "tls")]
         let connected = if let Some(tls) = &tls {
@@ -245,11 +300,14 @@ fn points(replies: iec60870::Replies<'_>, mut emit: impl FnMut(Point) -> io::Res
 }
 pub fn run(o: &Options, json_output: bool, color: bool, out: &mut impl Write) -> io::Result<bool> {
     let profile = ProfileArgs { profile: o.profile.clone(), ca: o.ca_width, cot: o.cot, ioa: o.ioa }.resolve(AddressWidth::One);
-    if o.ca > profile.ca.max() || matches!(o.action, Action::Read{ioa} | Action::Get{ioa,..} if ioa>profile.ioa.max()) {
+    if o.ca > profile.ca.max() || matches!(o.action, Action::Read{ioa} | Action::Get{ioa,..} | Action::Cmd{ioa,..} if ioa>profile.ioa.max()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "address exceeds the selected field width"));
     }
     if matches!(o.action, Action::Clock) && o.ca == profile.ca.max() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "clock requires one station common address"));
+    }
+    if matches!(o.action, Action::Cmd { .. }) && o.ca == profile.ca.max() {
+        return Err(invalid("cmd requires one station common address"));
     }
     if matches!(o.action, Action::Files | Action::Get { .. }) && o.ca == profile.ca.max() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "file operations require one station common address"));
@@ -259,6 +317,10 @@ pub fn run(o: &Options, json_output: bool, color: bool, out: &mut impl Write) ->
         let destination = files::Destination::prepare(output)?;
         let mut client = connect(o, profile)?;
         return files::get(&mut client, ca, Ioa(*ioa), *name, destination, json_output, out);
+    }
+    if let Action::Cmd { ioa, kind, value, direct, time } = &o.action {
+        let command = parse_command(kind, value)?;
+        return operate(o, profile, Ioa(*ioa), command, *direct || matches!(command, Command::Bitstring(_)), *time, json_output, out);
     }
     let mut c = connect(o, profile)?;
     let started = Instant::now();
@@ -304,7 +366,7 @@ pub fn run(o: &Options, json_output: bool, color: bool, out: &mut impl Write) ->
             emit(c.read(ca, Ioa(ioa)).map_err(io::Error::other)?)?;
             "read"
         }
-        Action::Clock | Action::Watch { .. } | Action::Files | Action::Get { .. } => return Ok(true),
+        Action::Clock | Action::Watch { .. } | Action::Files | Action::Get { .. } | Action::Cmd { .. } => return Ok(true),
     };
     // Each responding common address sends its own termination. Keep collecting
     // within an absolute window after the first one, even with unrelated traffic.
@@ -332,6 +394,48 @@ pub fn run(o: &Options, json_output: bool, color: bool, out: &mut impl Write) ->
     } else {
         let unit = if count == 1 { "point" } else { "points" };
         writeln!(out, "{count} {unit} in {seconds:.3} s")?;
+    }
+    Ok(true)
+}
+/// Announces the command on stderr, sends it and reports each step; a refusal exits 3.
+#[allow(clippy::too_many_arguments)]
+fn operate(o: &Options, profile: Profile, ioa: Ioa, command: Command, direct: bool, time: bool, json_output: bool, out: &mut impl Write) -> io::Result<bool> {
+    let type_id = command.type_id(time);
+    if !profile.permits(type_id) {
+        return Err(invalid("the selected profile does not permit this command type"));
+    }
+    let ca = CommonAddress(o.ca);
+    let mode = if direct { "direct" } else { "sbo" };
+    let procedure = if direct { "direct execute" } else { "select-before-operate" };
+    writeln!(io::stderr().lock(), "iec60870: sending {type_id} {command} to CA {ca} IOA {ioa}, {procedure}")?;
+    let mut c = connect(o, profile)?;
+    let started = Instant::now();
+    let steps = if direct { c.command(ca, ioa, command) } else { c.select_and_execute(ca, ioa, command) };
+    let mut report = |step: &str, cot: Option<Cot>| {
+        let seconds = started.elapsed().as_secs_f64();
+        if json_output {
+            let mut row = json!({"kind":"step","action":"cmd","ca":ca.0,"ioa":ioa.0,"command":command.to_string(),"type_id":type_id.0,"mode":mode,"step":step,"seconds":seconds});
+            if let (Some(cot), Some(fields)) = (cot, row.as_object_mut()) {
+                fields.extend([("cause".into(), json!(cot.cause.value())), ("cause_name".into(), json!(cot.cause.name()))]);
+            }
+            writeln!(out, "{row}")
+        } else {
+            let cause = cot.map(|c| format!(" ({c})")).unwrap_or_default();
+            writeln!(out, "CA {ca} IOA {ioa} {command}: {step}{cause} after {seconds:.3} s")
+        }
+    };
+    for step in steps.map_err(io::Error::other)? {
+        match step {
+            Ok(Progress::Selected) => report("selected", None)?,
+            Ok(Progress::Confirmed) => report("confirmed", None)?,
+            Ok(Progress::Completed) => report("terminated", None)?,
+            Ok(Progress::Failed(e)) | Err(e) => {
+                if let Error::Negative { cot } = e {
+                    report("refused", Some(cot))?;
+                }
+                return Err(io::Error::other(e));
+            }
+        }
     }
     Ok(true)
 }

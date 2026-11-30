@@ -320,6 +320,10 @@ fn mutual_tls_query_checks_station_and_client_identities() {
     let downloaded = run(&["client", &local, "--tls", &ca, &cert, &key, "get", "7", "2", "--output", output.to_str().unwrap()], b"");
     assert!(downloaded.status.success(), "{}", String::from_utf8_lossy(&downloaded.stderr));
     assert_eq!(fs::read(&output).unwrap(), [0, 255, 1]);
+    let refused = run(&["--json", "client", &local, "--tls", &ca, &cert, &key, "cmd", "5000", "single", "on"], b"");
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("select-before-operate"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&refused.stdout).unwrap()["step"], "refused");
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stalled = silent.local_addr().unwrap().to_string();
     let start = std::time::Instant::now();
