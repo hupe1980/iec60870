@@ -30,8 +30,7 @@ pub(crate) fn system_clock() -> BoxedClock {
     BoxedClock(Box::new(crate::time::SystemClock))
 }
 
-/// A clock shared by every connection a builder makes (a [`Session`](crate::Session) makes one
-/// per reconnect).
+/// A clock shared by every connection a builder makes (a `Session` makes one per reconnect).
 #[derive(Clone)]
 pub(crate) struct SharedClock(pub(crate) Arc<dyn Clock + Send + Sync>);
 
@@ -68,8 +67,8 @@ pub struct Client {
 }
 
 /// Configures a controlling station once, then connects it: [`connect`](Self::connect)
-/// (blocking [`Client`]), `connect_async` (Tokio [`AsyncClient`](crate::AsyncClient)) or
-/// `session` (a supervised [`Session`](crate::Session) that reconnects by itself).
+/// (blocking [`Client`]), `connect_async` (Tokio `AsyncClient`) or `session` (a supervised
+/// `Session` that reconnects by itself; both with feature `tokio`).
 ///
 /// ```no_run
 /// use iec60870::station::ClientConfig;
@@ -128,7 +127,7 @@ impl ClientBuilder {
         Ok(ControllingStation::new(link, self.config, self.clock.clone()))
     }
 
-    /// Connects within the link's t0 per address tried (then, with [`tls`](Self::tls), the
+    /// Connects within the link's t0 per address tried (then, with `tls` (feature `tls`), the
     /// handshake within t0). Data transfer is not started yet.
     pub fn connect(self, addr: impl ToSocketAddrs) -> Result<Client, Error> {
         let station = self.station()?;

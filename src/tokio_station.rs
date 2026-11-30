@@ -66,7 +66,7 @@ impl Drop for ActiveDownload<'_> {
 
 impl ClientBuilder {
     /// Connects over Tokio: TCP within the link's t0 (each resolved address is tried), then,
-    /// with [`tls`](Self::tls), the handshake within t0. Data transfer is not started yet.
+    /// with `tls` (feature `tls`), the handshake within t0. Data transfer is not started yet.
     ///
     /// ```no_run
     /// # async fn run() -> Result<(), iec60870::Error> {
