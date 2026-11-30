@@ -116,7 +116,7 @@ fn rust_server(image: &str, pki: &Pki, version: &str, protocol: &str) {
     let tls = TlsServerConfig::from_pem(pki.ca.cert.as_bytes(), pki.server.cert.as_bytes(), pki.server.key.as_bytes()).unwrap().on_event(hook);
     let mut db = Database::new();
     db.insert(CA, Ioa(100), true);
-    let _ = db.command(CA, Ioa(5000), CommandKind::Single).mode(CommandMode::DirectOrSelect);
+    db.command(CA, Ioa(5000), CommandKind::Single).mode(CommandMode::DirectOrSelect);
     // Keep the independent peer’s socket-readiness loop active during the test.
     let link = iec60870::cs104::Config { t3: std::time::Duration::from_secs(1), ..Default::default() };
     let server = Server::builder().link(link).tls(tls).bind("127.0.0.1:0", db).unwrap();

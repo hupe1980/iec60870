@@ -57,11 +57,11 @@ const CA: CommonAddress = CommonAddress(1);
 /// The outstation lib60870-C's client is pointed at.
 fn database() -> Database {
     let mut db = Database::new();
-    let _ = db.insert(CA, Ioa(100), true).group(1);
-    let _ = db.insert(CA, Ioa(101), DoublePointValue::On);
-    let _ = db.insert(CA, Ioa(200), 21.5f32);
-    let _ = db.insert(CA, Ioa(201), -7i16);
-    let _ = db.insert(CA, Ioa(300), BinaryCounterReading::new(1234));
+    db.insert(CA, Ioa(100), true).group(1);
+    db.insert(CA, Ioa(101), DoublePointValue::On);
+    db.insert(CA, Ioa(200), 21.5f32);
+    db.insert(CA, Ioa(201), -7i16);
+    db.insert(CA, Ioa(300), BinaryCounterReading::new(1234));
     for (ioa, kind) in [
         (5000, CommandKind::Single),
         (5001, CommandKind::Double),
@@ -71,9 +71,9 @@ fn database() -> Database {
         (5005, CommandKind::Float),
         (5006, CommandKind::Bitstring),
     ] {
-        let _ = db.command(CA, Ioa(ioa), kind).mode(CommandMode::DirectOrSelect);
+        db.command(CA, Ioa(ioa), kind).mode(CommandMode::DirectOrSelect);
     }
-    let _ = db.command(CA, Ioa(5100), CommandKind::Single); // select-before-operate only
+    db.command(CA, Ioa(5100), CommandKind::Single); // select-before-operate only
     db
 }
 

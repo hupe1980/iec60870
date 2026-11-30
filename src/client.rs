@@ -7,6 +7,7 @@ use std::boxed::Box;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cs104::{self, CloseReason, Cs104Link, Role};
@@ -25,9 +26,19 @@ impl Clock for BoxedClock {
     }
 }
 
-#[cfg(feature = "std")]
 pub(crate) fn system_clock() -> BoxedClock {
     BoxedClock(Box::new(crate::time::SystemClock))
+}
+
+/// A clock shared by every connection a builder makes (a [`Session`](crate::Session) makes one
+/// per reconnect).
+#[derive(Clone)]
+pub(crate) struct SharedClock(pub(crate) Arc<dyn Clock + Send + Sync>);
+
+impl Clock for SharedClock {
+    fn now(&self) -> Cp56Time2a {
+        self.0.now()
+    }
 }
 
 pub(crate) fn disconnected() -> Error {
@@ -56,7 +67,9 @@ pub struct Client {
     backlog: Option<VecDeque<Event>>,
 }
 
-/// Builds a [`Client`] with a non-default link, station configuration or clock.
+/// Configures a controlling station once, then connects it: [`connect`](Self::connect)
+/// (blocking [`Client`]), `connect_async` (Tokio [`AsyncClient`](crate::AsyncClient)) or
+/// `session` (a supervised [`Session`](crate::Session) that reconnects by itself).
 ///
 /// ```no_run
 /// use iec60870::station::ClientConfig;
@@ -68,15 +81,22 @@ pub struct Client {
 ///     .connect("10.0.0.5:2404")?;
 /// # Ok::<(), iec60870::Error>(())
 /// ```
+#[derive(Clone)]
 pub struct ClientBuilder {
-    link: cs104::Config,
-    config: ClientConfig,
-    clock: BoxedClock,
+    pub(crate) link: cs104::Config,
+    pub(crate) config: ClientConfig,
+    pub(crate) clock: SharedClock,
+    #[cfg(feature = "tls")]
+    pub(crate) tls: Option<(alloc::string::String, crate::tls::TlsClientConfig)>,
 }
 
 impl core::fmt::Debug for ClientBuilder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ClientBuilder").field("link", &self.link).field("config", &self.config).finish_non_exhaustive()
+        let mut d = f.debug_struct("ClientBuilder");
+        d.field("link", &self.link).field("config", &self.config);
+        #[cfg(feature = "tls")]
+        d.field("tls_server_name", &self.tls.as_ref().map(|(name, _)| name));
+        d.finish_non_exhaustive()
     }
 }
 
@@ -98,21 +118,33 @@ impl ClientBuilder {
     /// The clock that time-tags clock synchronisation, test commands and time-tagged commands
     /// (default: the system clock, UTC).
     #[must_use]
-    pub fn clock(mut self, clock: impl Clock + Send + 'static) -> Self {
-        self.clock = BoxedClock(Box::new(clock));
+    pub fn clock(mut self, clock: impl Clock + Send + Sync + 'static) -> Self {
+        self.clock = SharedClock(Arc::new(clock));
         self
     }
 
-    /// Connects within the link's t0 per address tried. Data transfer is not started yet.
-    pub fn connect(self, addr: impl ToSocketAddrs) -> Result<Client, Error> {
+    pub(crate) fn station(&self) -> Result<ControllingStation<Cs104Link>, Error> {
         let link = Cs104Link::new(Role::Controlling, self.link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(ControllingStation::new(link, self.config, self.clock.clone()))
+    }
+
+    /// Connects within the link's t0 per address tried (then, with [`tls`](Self::tls), the
+    /// handshake within t0). Data transfer is not started yet.
+    pub fn connect(self, addr: impl ToSocketAddrs) -> Result<Client, Error> {
+        let station = self.station()?;
         let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
         for addr in addr.to_socket_addrs()? {
             match TcpStream::connect_timeout(&addr, self.link.t0) {
                 Ok(stream) => {
                     stream.set_nodelay(true)?;
-                    let station = ControllingStation::new(link, self.config, self.clock);
-                    return Ok(Client { driver: BlockingDriver::new(station, ClientStream::Tcp(stream)), backlog: Some(VecDeque::new()) });
+                    #[cfg(feature = "tls")]
+                    let stream = match &self.tls {
+                        Some((name, tls)) => ClientStream::Tls(Box::new(tls.connect(stream, name, self.link.t0)?)),
+                        None => ClientStream::Tcp(stream),
+                    };
+                    #[cfg(not(feature = "tls"))]
+                    let stream = ClientStream::Tcp(stream);
+                    return Ok(Client { driver: BlockingDriver::new(station, stream), backlog: Some(VecDeque::new()) });
                 }
                 Err(e) => last = e,
             }
@@ -129,7 +161,13 @@ impl Client {
 
     /// A builder for a non-default configuration.
     pub fn builder() -> ClientBuilder {
-        ClientBuilder { link: cs104::Config::default(), config: ClientConfig::default(), clock: system_clock() }
+        ClientBuilder {
+            link: cs104::Config::default(),
+            config: ClientConfig::default(),
+            clock: SharedClock(Arc::new(crate::time::SystemClock)),
+            #[cfg(feature = "tls")]
+            tls: None,
+        }
     }
 
     /// The station core (its configuration, its link state).

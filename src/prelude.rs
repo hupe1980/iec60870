@@ -11,5 +11,5 @@ pub use crate::station::{
 };
 #[cfg(feature = "std")]
 pub use crate::time::SystemClock;
-pub use crate::time::{Clock, Cp16Time2a, Cp24Time2a, Cp56Time2a, DateTime, Instant};
+pub use crate::time::{Clock, Cp16Time2a, Cp24Time2a, Cp56Time2a, DateTime, Instant, TimeZone};
 pub use crate::types::*;

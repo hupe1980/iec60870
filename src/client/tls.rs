@@ -1,37 +1,21 @@
 //! [`Client`] over TLS (IEC 62351-3, feature `tls`).
 
-use std::boxed::Box;
-use std::collections::VecDeque;
-use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use alloc::string::ToString;
+use std::net::ToSocketAddrs;
 
 use super::{Client, ClientBuilder};
-use crate::cs104::{Cs104Link, Role};
-use crate::driver::BlockingDriver;
-use crate::station::{ControllingStation, Error};
+use crate::station::Error;
 use crate::tls::TlsClientConfig;
-use crate::transport::ClientStream;
 
 impl ClientBuilder {
-    /// Connects over TLS: TCP within the link's t0 per address tried, then the handshake
-    /// within t0, verifying the outstation's certificate against the trust anchors and
-    /// `server_name` (the DNS name or IP address in its certificate) and presenting the
-    /// client's own. Data transfer is not started yet.
-    pub fn connect_tls(self, addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientConfig) -> Result<Client, Error> {
-        let link = Cs104Link::new(Role::Controlling, self.link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
-        for addr in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, self.link.t0) {
-                Ok(stream) => {
-                    stream.set_nodelay(true)?;
-                    let stream = tls.connect(stream, server_name, self.link.t0)?;
-                    let station = ControllingStation::new(link, self.config, self.clock);
-                    return Ok(Client { driver: BlockingDriver::new(station, ClientStream::Tls(Box::new(stream))), backlog: Some(VecDeque::new()) });
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last.into())
+    /// Connects over TLS from now on: after TCP, the handshake runs within the link's t0,
+    /// verifying the outstation's certificate against the trust anchors and `server_name` (the
+    /// DNS name or IP address in its certificate) and presenting the client's own. A failed
+    /// handshake fails the connection; there is no fallback to plain TCP.
+    #[must_use]
+    pub fn tls(mut self, server_name: &str, config: TlsClientConfig) -> Self {
+        self.tls = Some((server_name.to_string(), config));
+        self
     }
 }
 
@@ -51,6 +35,6 @@ impl Client {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn connect_tls(addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientConfig) -> Result<Client, Error> {
-        Self::builder().connect_tls(addr, server_name, tls)
+        Self::builder().tls(server_name, tls.clone()).connect(addr)
     }
 }

@@ -4,9 +4,9 @@
 //! The wire formats keep their octets **exactly as received** — the invalid (IV) and
 //! summer-time (SU) flags, the reserved bits, and field values outside the calendar (a minute
 //! of 61) survive a decode and re-encode unchanged. Whether a CP56Time2a is UTC or local time
-//! is an agreement between the systems, not a property of the octets, so nothing here converts
-//! time zones; [`Cp56Time2a::to_date_time`] and [`Cp56Time2a::from_unix_millis`] are plain
-//! calendar arithmetic.
+//! is an agreement between the systems, not a property of the octets:
+//! [`Cp56Time2a::to_unix_millis`] is plain calendar arithmetic, and
+//! [`Cp56Time2a::to_unix_millis_in`] applies a [`TimeZone`].
 //!
 //! ```
 //! use iec60870::time::{Cp56Time2a, DateTime};
@@ -363,6 +363,109 @@ impl fmt::Debug for Cp56Time2a {
     }
 }
 
+/// The time scale the stations agreed CP56Time2a carries: the octets hold a civil time and an
+/// SU (summer-time) flag, but no offset.
+///
+/// [`CentralEurope`](Self::CentralEurope) reads SU to tell CET (UTC+1) from CEST (UTC+2), so
+/// the hour repeated in October is unambiguous, and sets SU by the EU rule (summer time from
+/// 01:00 UTC on the last Sunday of March to 01:00 UTC on the last Sunday of October). Other
+/// zones with summer time need their own [`Clock`] and conversion.
+///
+/// ```
+/// use iec60870::time::{Cp56Time2a, DateTime, TimeZone};
+///
+/// let utc_noon = DateTime::new(2026, 7, 1, 12, 0, 0, 0).to_unix_millis().unwrap();
+/// let tag = Cp56Time2a::from_unix_millis_in(utc_noon, TimeZone::CentralEurope).unwrap();
+/// assert_eq!(tag.to_string(), "2026-07-01 14:00:00.000 SU");
+/// assert_eq!(tag.to_unix_millis_in(TimeZone::CentralEurope), Some(utc_noon));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TimeZone {
+    /// UTC; SU is ignored on reading and never set.
+    #[default]
+    Utc,
+    /// A fixed offset in minutes east of UTC (at most ±14 h); SU is ignored and never set.
+    Fixed(i16),
+    /// CET/CEST, the SU flag telling which.
+    CentralEurope,
+}
+
+impl TimeZone {
+    /// The offset from UTC in milliseconds, for a tag with or without SU.
+    fn offset_millis(self, summer: bool) -> Option<i64> {
+        let minutes = match self {
+            TimeZone::Utc => 0,
+            TimeZone::Fixed(m) if m.unsigned_abs() <= 14 * 60 => i64::from(m),
+            TimeZone::Fixed(_) => return None,
+            TimeZone::CentralEurope => 60 + 60 * i64::from(summer),
+        };
+        Some(minutes * 60_000)
+    }
+
+    /// Whether summer time applies at `unix_millis` (UTC).
+    fn is_summer_at(self, unix_millis: u64) -> bool {
+        if self != TimeZone::CentralEurope {
+            return false;
+        }
+        let Some(year) = DateTime::from_unix_millis(unix_millis).map(|d| d.year) else { return false };
+        let one_am_last_sunday = |month: u8| {
+            let last = days_from_civil(i64::from(year), u32::from(month), u32::from(days_in_month(year, month)));
+            // 1970-01-01 was a Thursday; (days + 4) mod 7 is 0 on a Sunday.
+            let sunday = last - (last + 4).rem_euclid(7);
+            u64::try_from(sunday).unwrap_or(0) * MS_PER_DAY + 3_600_000
+        };
+        (one_am_last_sunday(3)..one_am_last_sunday(10)).contains(&unix_millis)
+    }
+
+    /// A clock that reads `utc` and publishes this zone's local time, SU set in summer.
+    ///
+    /// ```
+    /// use iec60870::time::{Clock, Cp56Time2a, DateTime, TimeZone};
+    ///
+    /// let utc = || Cp56Time2a::from_date_time(DateTime::new(2026, 1, 15, 12, 0, 0, 0)).unwrap();
+    /// let local = TimeZone::CentralEurope.clock(utc);
+    /// assert_eq!(local.now().to_string(), "2026-01-15 13:00:00.000");
+    /// ```
+    pub fn clock<C: Clock>(self, utc: C) -> ZonedClock<C> {
+        ZonedClock { zone: self, utc }
+    }
+}
+
+/// A [`Clock`] publishing local time; from [`TimeZone::clock`].
+#[derive(Clone, Copy, Debug)]
+pub struct ZonedClock<C> {
+    zone: TimeZone,
+    utc: C,
+}
+
+impl<C: Clock> Clock for ZonedClock<C> {
+    fn now(&self) -> Cp56Time2a {
+        let utc = self.utc.now();
+        utc.to_unix_millis_in(TimeZone::Utc).and_then(|millis| Cp56Time2a::from_unix_millis_in(millis, self.zone)).unwrap_or_else(|| utc.with_invalid(true))
+    }
+}
+
+impl Cp56Time2a {
+    /// The UTC instant this tag names when it carries `zone`'s local time, in milliseconds since
+    /// 1970-01-01; `None` if IV is set, a field is outside the calendar, or the offset is out
+    /// of range.
+    pub fn to_unix_millis_in(&self, zone: TimeZone) -> Option<u64> {
+        if self.is_invalid() {
+            return None;
+        }
+        let local = i64::try_from(self.to_unix_millis()?).ok()?;
+        u64::try_from(local - zone.offset_millis(self.is_summer_time())?).ok()
+    }
+
+    /// The tag carrying `zone`'s local time for the UTC instant `millis`, SU set in summer;
+    /// `None` outside 2000–2099 local time or for an offset out of range.
+    pub fn from_unix_millis_in(millis: u64, zone: TimeZone) -> Option<Self> {
+        let summer = zone.is_summer_at(millis);
+        let local = i64::try_from(millis).ok()?.checked_add(zone.offset_millis(summer)?)?;
+        Some(Self::from_unix_millis(u64::try_from(local).ok()?)?.with_summer_time(summer))
+    }
+}
+
 /// CP24Time2a, the three-octet binary time: milliseconds and minutes within the hour, with the
 /// invalid (IV) and substituted flags — the first three octets of a [`Cp56Time2a`]. Kept as
 /// received.
@@ -653,6 +756,43 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn central_europe_follows_su_and_the_eu_rule() {
+        let utc = |y, mo, d, h, mi| DateTime::new(y, mo, d, h, mi, 0, 0).to_unix_millis().unwrap();
+        let ce = TimeZone::CentralEurope;
+        let at = |millis| Cp56Time2a::from_unix_millis_in(millis, ce).unwrap();
+        // Summer tag, SU set; winter tag, SU clear.
+        let summer = Cp56Time2a::from_date_time(DateTime::new(2026, 7, 1, 14, 0, 0, 0)).unwrap().with_summer_time(true);
+        assert_eq!(summer.to_unix_millis_in(ce), Some(utc(2026, 7, 1, 12, 0)));
+        let winter = Cp56Time2a::from_date_time(DateTime::new(2026, 1, 15, 13, 0, 0, 0)).unwrap();
+        assert_eq!(winter.to_unix_millis_in(ce), Some(utc(2026, 1, 15, 12, 0)));
+        // 2026: summer time from 29 March to 25 October, 01:00 UTC.
+        let spring = utc(2026, 3, 29, 1, 0);
+        assert_eq!(at(spring - 1).to_string(), "2026-03-29 01:59:59.999");
+        assert_eq!(at(spring).to_string(), "2026-03-29 03:00:00.000 SU");
+        let autumn = utc(2026, 10, 25, 1, 0);
+        assert_eq!(at(autumn - 1).to_string(), "2026-10-25 02:59:59.999 SU");
+        assert_eq!(at(autumn).to_string(), "2026-10-25 02:00:00.000");
+        // The repeated hour reads back to two different instants.
+        for millis in [spring - 1, spring, autumn - 1, autumn, autumn + 1_800_000] {
+            assert_eq!(at(millis).to_unix_millis_in(ce), Some(millis));
+        }
+        assert_eq!(Cp56Time2a::from_unix_millis_in(utc(2026, 7, 1, 12, 0), TimeZone::Fixed(-300)).unwrap().to_string(), "2026-07-01 07:00:00.000");
+        assert_eq!(TimeZone::Utc.clock(|| summer).now(), summer.with_summer_time(false));
+    }
+
+    #[test]
+    fn zone_conversion_refuses_what_it_cannot_name() {
+        let ok = Cp56Time2a::from_date_time(DateTime::new(2026, 1, 15, 13, 0, 0, 0)).unwrap();
+        assert!(ok.with_invalid(true).to_unix_millis_in(TimeZone::Utc).is_none());
+        let mut octets = ok.octets();
+        octets[2] = 61;
+        assert!(Cp56Time2a::from_octets(octets).to_unix_millis_in(TimeZone::CentralEurope).is_none());
+        assert!(ok.to_unix_millis_in(TimeZone::Fixed(14 * 60 + 1)).is_none());
+        assert!(Cp56Time2a::from_unix_millis_in(0, TimeZone::Fixed(-14 * 60 - 1)).is_none());
+        assert!(TimeZone::CentralEurope.clock(|| ok.with_invalid(true)).now().is_invalid());
+    }
 
     #[test]
     fn civil_round_trip_over_the_whole_format_range() {

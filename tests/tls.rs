@@ -307,9 +307,9 @@ const CA: CommonAddress = CommonAddress(1);
 
 fn database() -> Database {
     let mut db = Database::new();
-    let _ = db.insert(CA, Ioa(100), true);
-    let _ = db.insert(CA, Ioa(200), 21.5f32);
-    let _ = db.command(CA, Ioa(5000), CommandKind::Single).mode(CommandMode::DirectOrSelect);
+    db.insert(CA, Ioa(100), true);
+    db.insert(CA, Ioa(200), 21.5f32);
+    db.command(CA, Ioa(5000), CommandKind::Single).mode(CommandMode::DirectOrSelect);
     db
 }
 
@@ -384,6 +384,41 @@ async fn async_client_and_server_over_tls() {
     let anonymous = AsyncClient::connect_tls(addr, "localhost", &anonymous_client(&pki)).await;
     if let Ok(mut c) = anonymous {
         assert!(c.start().await.is_err());
+    }
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_over_tls_starts_and_an_untrusted_outstation_never_does() {
+    use iec60870::{Backoff, SessionEvent};
+    let pki = Pki::new();
+    let server = Server::builder().tls(server_cfg(&pki)).bind_async("127.0.0.1:0", database()).await.unwrap();
+    let addr = server.local_addr();
+    let handle = server.handle();
+    tokio::spawn(server.run(|_: &CommandRequest| Decision::Accept));
+    let quick = Backoff { initial: Duration::from_millis(20), max: Duration::from_millis(40) };
+
+    let (session, mut events) = Client::builder().tls("localhost", client_cfg(&pki)).session(addr).interrogate(CA).backoff(quick).spawn();
+    let mut points = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.next()).await.unwrap().unwrap() {
+            SessionEvent::Station(Event::Point(_)) => points += 1,
+            SessionEvent::Station(Event::InterrogationComplete { .. }) => break,
+            SessionEvent::Disconnected { reason, .. } => panic!("{reason}"),
+            _ => {}
+        }
+    }
+    assert_eq!(points, 2);
+    session.select_and_execute(CA, Ioa(5000), Command::single(true)).await.unwrap();
+    session.shutdown();
+
+    // Trusting another CA: every attempt fails in the handshake, none starts data transfer.
+    let (_untrusting, mut events) = Client::builder().tls("localhost", client_cfg(&Pki::new())).session(addr).backoff(quick).spawn();
+    for _ in 0..3 {
+        match tokio::time::timeout(Duration::from_secs(5), events.next()).await.unwrap().unwrap() {
+            SessionEvent::Disconnected { reason: iec60870::Error::Io(e), .. } => drop(tls_cause(&e)), // a TLS refusal, not a TCP error
+            other => panic!("{other:?}"),
+        }
     }
     handle.shutdown();
 }

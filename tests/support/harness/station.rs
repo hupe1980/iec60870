@@ -32,16 +32,16 @@ const CAPACITY: usize = 32;
 pub fn station(data: &[u8]) {
     let ca = CommonAddress(1);
     let mut db = Database::new();
-    let _ = db.insert(ca, Ioa(1), false).group(1);
-    let _ = db.insert(ca, Ioa(2), DoublePointValue::On);
-    let _ = db.insert(ca, Ioa(3), 1.5f32).cyclic(true);
-    let _ = db.insert(ca, Ioa(4), 7i16).background(true);
-    let _ = db.insert(ca, Ioa(5), BinaryCounterReading::new(9)).counter_group(1);
-    let _ = db.insert(CommonAddress(2), Ioa(1), true);
-    let _ = db.command(ca, Ioa(10), CommandKind::Single);
-    let _ = db.command(ca, Ioa(11), CommandKind::Double).mode(CommandMode::Direct);
-    let _ = db.command(ca, Ioa(12), CommandKind::Float).mode(CommandMode::DirectOrSelect);
-    let _ = db.command(ca, Ioa(13), CommandKind::Bitstring);
+    db.insert(ca, Ioa(1), false).group(1);
+    db.insert(ca, Ioa(2), DoublePointValue::On);
+    db.insert(ca, Ioa(3), 1.5f32).cyclic(true);
+    db.insert(ca, Ioa(4), 7i16).background(true);
+    db.insert(ca, Ioa(5), BinaryCounterReading::new(9)).counter_group(1);
+    db.insert(CommonAddress(2), Ioa(1), true);
+    db.command(ca, Ioa(10), CommandKind::Single);
+    db.command(ca, Ioa(11), CommandKind::Double).mode(CommandMode::Direct);
+    db.command(ca, Ioa(12), CommandKind::Float).mode(CommandMode::DirectOrSelect);
+    db.command(ca, Ioa(13), CommandKind::Bitstring);
     let config = ServerConfig {
         event_capacity: CAPACITY,
         cyclic_period: Duration::from_secs(2),

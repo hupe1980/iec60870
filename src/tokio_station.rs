@@ -1,7 +1,10 @@
 //! The Tokio client and server: [`AsyncClient`], [`AsyncServer`].
 
+mod session;
 #[cfg(feature = "tls")]
 mod tls;
+
+pub use session::{Backoff, Session, SessionBuilder, SessionEvent, SessionEvents};
 
 use std::boxed::Box;
 use std::collections::VecDeque;
@@ -17,15 +20,14 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use crate::client::{BoxedClock, disconnected, is_reply, system_clock};
+use crate::client::{ClientBuilder, disconnected, is_reply};
 use crate::cs104::{self, Cs104Link, Role};
 use crate::driver::TokioDriver;
 use crate::server::{ConnWriter, ServerBuilder, Shared, State};
 use crate::station::{
-    ClientConfig, Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, GroupId, Parameter, Point, Progress, RequestId, ServerEvent,
-    UpdateError, Value,
+    Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, GroupId, Parameter, Point, Progress, RequestId, ServerEvent, UpdateError, Value,
 };
-use crate::time::{Clock, Cp56Time2a};
+use crate::time::Cp56Time2a;
 use crate::transport::BoxedAsyncStream;
 use crate::types::{Cause, CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
 
@@ -62,24 +64,43 @@ impl Drop for ActiveDownload<'_> {
     }
 }
 
-impl AsyncClient {
-    /// Connects to an outstation with the default configuration.
-    pub async fn connect(addr: impl ToSocketAddrs) -> Result<AsyncClient, Error> {
-        Self::connect_with(addr, cs104::Config::default(), ClientConfig::default(), system_clock()).await
+impl ClientBuilder {
+    /// Connects over Tokio: TCP within the link's t0 (each resolved address is tried), then,
+    /// with [`tls`](Self::tls), the handshake within t0. Data transfer is not started yet.
+    ///
+    /// ```no_run
+    /// # async fn run() -> Result<(), iec60870::Error> {
+    /// let client = iec60870::Client::builder()
+    ///     .link(iec60870::cs104::Config { k: 24, ..Default::default() })
+    ///     .connect_async("10.0.0.5:2404")
+    ///     .await?;
+    /// # let _ = client; Ok(()) }
+    /// ```
+    pub async fn connect_async(self, addr: impl ToSocketAddrs) -> Result<AsyncClient, Error> {
+        let station = self.station()?;
+        let (stream, _) = self.open(addr).await?;
+        Ok(AsyncClient { driver: TokioDriver::new(station, stream), backlog: VecDeque::new() })
     }
 
-    /// Connects with a link configuration, a station configuration and a clock.
-    pub async fn connect_with(
-        addr: impl ToSocketAddrs,
-        link: cs104::Config,
-        config: ClientConfig,
-        clock: impl Clock + Send + 'static,
-    ) -> Result<AsyncClient, Error> {
-        let core = Cs104Link::new(Role::Controlling, link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let stream = tokio::time::timeout(link.t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    /// TCP (and TLS) within t0 each; the transport of a fresh connection.
+    pub(crate) async fn open(&self, addr: impl ToSocketAddrs) -> Result<(BoxedAsyncStream, SocketAddr), Error> {
+        let t0 = self.link.t0;
+        let stream = tokio::time::timeout(t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         stream.set_nodelay(true)?;
-        let station = ControllingStation::new(core, config, BoxedClock(Box::new(clock)));
-        Ok(AsyncClient { driver: TokioDriver::new(station, Box::new(stream)), backlog: VecDeque::new() })
+        let peer = stream.peer_addr()?;
+        #[cfg(feature = "tls")]
+        if let Some((name, tls)) = &self.tls {
+            return Ok((Box::new(tls.connect_async(stream, name, t0).await?), peer));
+        }
+        Ok((Box::new(stream), peer))
+    }
+}
+
+impl AsyncClient {
+    /// Connects to an outstation with the default configuration; see
+    /// [`Client::builder`](crate::Client::builder) for others.
+    pub async fn connect(addr: impl ToSocketAddrs) -> Result<AsyncClient, Error> {
+        crate::Client::builder().connect_async(addr).await
     }
 
     /// The station core.
@@ -565,6 +586,20 @@ impl AsyncServerHandle {
     }
 
     /// The next station event, waiting at most `max_wait`.
+    ///
+    /// Every command the station decided is a [`ServerEvent::CommandDecision`], so a test can
+    /// assert that a monitor-only client sent none:
+    ///
+    /// ```
+    /// # async fn check(handle: iec60870::AsyncServerHandle) {
+    /// use iec60870::station::ServerEvent;
+    /// use std::time::Duration;
+    ///
+    /// while let Some(event) = handle.next_event(Duration::from_millis(100)).await {
+    ///     assert!(!matches!(event, ServerEvent::CommandDecision { .. }), "unexpected {event:?}");
+    /// }
+    /// # }
+    /// ```
     pub async fn next_event(&self, max_wait: Duration) -> Option<ServerEvent> {
         let until = tokio::time::Instant::now() + max_wait;
         loop {

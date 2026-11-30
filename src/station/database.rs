@@ -109,7 +109,12 @@ pub(crate) struct CommandEntry {
 /// A monitored point is inserted with its initial value — its kind is the value's kind — and
 /// sensible defaults: spontaneous events with a CP56Time2a time tag, answered in station
 /// interrogation. Integrated totals are answered in counter interrogation instead and are not
-/// spontaneous. Each default is one call away:
+/// spontaneous. Each default is one call away.
+///
+/// The time tag decides the type identification of spontaneous events: a short float is sent
+/// as `M_ME_TF_1` (36) by default and as `M_ME_NC_1` (13) with
+/// [`time_format(TimeFormat::None)`](PointOptions::time_format). Interrogation replies are
+/// untagged wherever the type has an untagged form.
 ///
 /// ```
 /// use iec60870::prelude::*;
@@ -254,27 +259,31 @@ impl PointSource for Database {
     }
 }
 
-/// The transmission options of a point just inserted into a [`Database`].
+/// The transmission options of a point just inserted into a [`Database`]. Each setter
+/// applies at once, so a chain may end anywhere:
 ///
 /// ```
+/// #![deny(unused_must_use)]
 /// use iec60870::prelude::*;
 ///
 /// let mut db = Database::new();
 /// db.insert(CommonAddress(1), Ioa(7), 0.0f32).group(3).cyclic(true).spontaneous(false);
+/// db.insert(CommonAddress(1), Ioa(8), 0.0f32).time_format(TimeFormat::None);
 /// ```
 #[derive(Debug)]
 pub struct PointOptions<'a>(&'a mut PointEntry);
 
+// The setters change the point in place; the returned `Self` is only for chaining, so a
+// statement that ignores it is fine.
+#[allow(clippy::return_self_not_must_use)]
 impl PointOptions<'_> {
     /// The time tag of its spontaneous events (default CP56Time2a).
-    #[must_use]
     pub fn time_format(self, format: TimeFormat) -> Self {
         self.0.format = format;
         self
     }
 
     /// Whether an update produces a spontaneous event (default on, off for counters).
-    #[must_use]
     pub fn spontaneous(self, on: bool) -> Self {
         self.0.spontaneous = on;
         self
@@ -282,35 +291,30 @@ impl PointOptions<'_> {
 
     /// Whether station interrogation answers it (default on, off for counters and
     /// protection events).
-    #[must_use]
     pub fn interrogation(self, on: bool) -> Self {
         self.0.interrogation = on;
         self
     }
 
     /// The interrogation group 1–16 that also answers it; other numbers clear the group.
-    #[must_use]
     pub fn group(self, group: u8) -> Self {
         self.0.group = (1..=16).contains(&group).then_some(group);
         self
     }
 
     /// Whether it is transmitted periodically (COT 1) every `cyclic_period`.
-    #[must_use]
     pub fn cyclic(self, on: bool) -> Self {
         self.0.cyclic = on;
         self
     }
 
     /// Whether it is transmitted in the background scan (COT 2).
-    #[must_use]
     pub fn background(self, on: bool) -> Self {
         self.0.background = on;
         self
     }
 
     /// The counter interrogation group 1–4 of an integrated-totals point; other numbers clear it.
-    #[must_use]
     pub fn counter_group(self, group: u8) -> Self {
         self.0.counter_group = (1..=4).contains(&group).then_some(group);
         self
@@ -328,10 +332,10 @@ impl PointOptions<'_> {
 #[derive(Debug)]
 pub struct CommandOptions<'a>(&'a mut CommandEntry);
 
+#[allow(clippy::return_self_not_must_use)]
 impl CommandOptions<'_> {
     /// How commands are accepted (default select-before-operate; bitstring commands, which
     /// carry no select bit, default to direct).
-    #[must_use]
     pub fn mode(self, mode: CommandMode) -> Self {
         self.0.mode = mode;
         self
@@ -392,10 +396,10 @@ mod tests {
     fn defaults_and_options() {
         let ca = CommonAddress(2);
         let mut db = Database::new();
-        let _ = db.insert(ca, Ioa(1), true);
-        let _ = db.insert(ca, Ioa(2), BinaryCounterReading::new(5)).counter_group(9);
-        let _ = db.insert(CommonAddress(3), Ioa(1), 1.0f32).group(16).cyclic(true).background(true).spontaneous(false).interrogation(false);
-        let _ = db.command(CommonAddress(4), Ioa(9), CommandKind::Bitstring);
+        db.insert(ca, Ioa(1), true);
+        db.insert(ca, Ioa(2), BinaryCounterReading::new(5)).counter_group(9);
+        db.insert(CommonAddress(3), Ioa(1), 1.0f32).group(16).cyclic(true).background(true).spontaneous(false).interrogation(false);
+        db.command(CommonAddress(4), Ioa(9), CommandKind::Bitstring);
         let p = &db.points[&(ca, Ioa(1))];
         assert!(p.spontaneous && p.interrogation && p.format == TimeFormat::Cp56);
         let c = &db.points[&(ca, Ioa(2))];

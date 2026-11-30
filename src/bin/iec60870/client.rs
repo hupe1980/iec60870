@@ -184,7 +184,7 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
         let connected = if let Some(tls) = &tls {
             let (host, _) = addr.rsplit_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing port"))?;
             let name = options.tls_server_name.as_deref().unwrap_or_else(|| host.trim_start_matches('[').trim_end_matches(']'));
-            builder.connect_tls(address, name, tls)
+            builder.tls(name, tls.clone()).connect(address)
         } else {
             builder.connect(address)
         };

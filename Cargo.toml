@@ -50,8 +50,9 @@ cs101 = []
 # Station directory listing and local catalogs of file records.
 file-transfer = []
 file-store-fs = ["file-transfer", "std", "dep:cap-std", "dep:cap-fs-ext"]
-# Async runner (`driver::TokioDriver`) and `cs104::connect_async` / `accept_async` over Tokio.
-tokio = ["std", "dep:tokio"]
+# Async runner (`driver::TokioDriver`), `cs104::connect_async` / `accept_async`, the Tokio
+# client and server, and the supervised `Session` (its events are a `futures_core::Stream`).
+tokio = ["std", "dep:tokio", "dep:futures-core"]
 # Blocking serial adapter for the 101 link (`cs101::open_serial`) over the `serialport` crate.
 serial = ["std", "cs101", "dep:serialport"]
 # IEC 62351-3 TLS for 104 (`tls` module, `cs104::connect_tls` / `accept_tls`) over rustls with
@@ -68,6 +69,7 @@ serde_json = { version = "1", optional = true }
 cap-std = { version = "4", optional = true }
 cap-fs-ext = { version = "4", optional = true }
 tokio = { version = "1.38", optional = true, default-features = false, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+futures-core = { version = "0.3.31", optional = true, default-features = false }
 serialport = { version = "4.10", optional = true, default-features = false }
 rustls = { version = "0.23.31", optional = true, default-features = false, features = ["std", "tls12", "ring"] }
 tokio-rustls = { version = "0.26.2", optional = true, default-features = false, features = ["tls12", "ring"] }
@@ -265,6 +267,16 @@ required-features = ["cs104", "std"]
 name = "cs101_station"
 path = "tests/cs101_station.rs"
 required-features = ["cs101"]
+
+[[test]]
+name = "session"
+path = "tests/session.rs"
+required-features = ["cs104", "tokio"]
+
+[[example]]
+name = "session"
+path = "examples/session.rs"
+required-features = ["cs104", "tokio"]
 
 [[test]]
 name = "tls"

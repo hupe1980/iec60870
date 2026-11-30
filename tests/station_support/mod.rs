@@ -84,16 +84,16 @@ pub struct Rig {
 pub fn database() -> Database {
     let ca = CommonAddress(1);
     let mut db = Database::new();
-    let _ = db.insert(ca, Ioa(100), false);
-    let _ = db.insert(ca, Ioa(101), DoublePointValue::Off).group(2);
-    let _ = db.insert(ca, Ioa(200), 21.5f32).group(2);
-    let _ = db.insert(ca, Ioa(201), 7i16);
-    let _ = db.insert(ca, Ioa(300), BinaryCounterReading::new(1000)).counter_group(1);
-    let _ = db.insert(ca, Ioa(301), BinaryCounterReading::new(2000)).counter_group(2);
-    let _ = db.command(ca, Ioa(5000), CommandKind::Single);
-    let _ = db.command(ca, Ioa(5001), CommandKind::Double).mode(CommandMode::Direct);
-    let _ = db.command(ca, Ioa(5002), CommandKind::Float).mode(CommandMode::DirectOrSelect);
-    let _ = db.command(ca, Ioa(5003), CommandKind::Bitstring);
+    db.insert(ca, Ioa(100), false);
+    db.insert(ca, Ioa(101), DoublePointValue::Off).group(2);
+    db.insert(ca, Ioa(200), 21.5f32).group(2);
+    db.insert(ca, Ioa(201), 7i16);
+    db.insert(ca, Ioa(300), BinaryCounterReading::new(1000)).counter_group(1);
+    db.insert(ca, Ioa(301), BinaryCounterReading::new(2000)).counter_group(2);
+    db.command(ca, Ioa(5000), CommandKind::Single);
+    db.command(ca, Ioa(5001), CommandKind::Double).mode(CommandMode::Direct);
+    db.command(ca, Ioa(5002), CommandKind::Float).mode(CommandMode::DirectOrSelect);
+    db.command(ca, Ioa(5003), CommandKind::Bitstring);
     db
 }
 

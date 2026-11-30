@@ -76,6 +76,9 @@ pub mod tls;
 // (Cargo has no feature conjunction); without `tokio` it is linked but unused.
 #[cfg(all(feature = "tls", not(feature = "tokio")))]
 use tokio_rustls as _;
+// The `Session` stream needs `futures-core`, which `tokio` brings even without `cs104`.
+#[cfg(all(feature = "tokio", not(feature = "cs104")))]
+use futures_core as _;
 #[cfg(all(feature = "tokio", feature = "cs104"))]
 mod tokio_station;
 #[cfg(all(feature = "std", feature = "cs104"))]
@@ -93,7 +96,9 @@ pub use driver::Protocol;
 #[cfg(all(feature = "std", feature = "cs104"))]
 pub use server::{Server, ServerBuilder, ServerHandle};
 pub use station::{Command, CommandRequest, Database, Decision, Error};
-pub use time::{Clock, Cp16Time2a, Cp24Time2a, Cp56Time2a, DateTime, Instant};
+pub use time::{Clock, Cp16Time2a, Cp24Time2a, Cp56Time2a, DateTime, Instant, TimeZone};
 #[cfg(all(feature = "tokio", feature = "cs104"))]
-pub use tokio_station::{AsyncClient, AsyncCommandSteps, AsyncReplies, AsyncServer, AsyncServerHandle};
+pub use tokio_station::{
+    AsyncClient, AsyncCommandSteps, AsyncReplies, AsyncServer, AsyncServerHandle, Backoff, Session, SessionBuilder, SessionEvent, SessionEvents,
+};
 pub use types::{Cause, CommonAddress, Cot, Ioa, Quality, TypeId};

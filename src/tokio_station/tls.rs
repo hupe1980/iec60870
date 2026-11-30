@@ -1,8 +1,6 @@
 //! [`AsyncClient`] and [`AsyncServer`] over TLS (IEC 62351-3, features `tls` and `tokio`).
 
 use std::boxed::Box;
-use std::collections::VecDeque;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,36 +11,16 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
 
 use super::{AsyncClient, AsyncServer, TaskWriter};
-use crate::client::{BoxedClock, system_clock};
-use crate::cs104::{self, Cs104Link, Role};
-use crate::driver::TokioDriver;
+use crate::cs104::{Cs104Link, Role};
 use crate::server::State;
-use crate::station::{ClientConfig, ControllingStation, Error, GroupId};
-use crate::time::Clock;
+use crate::station::{Error, GroupId};
 use crate::tls::{TlsClientConfig, TlsServerConfig};
 
 impl AsyncClient {
-    /// [`Client::connect_tls`](crate::Client::connect_tls) over Tokio.
+    /// [`Client::connect_tls`](crate::Client::connect_tls) over Tokio; for other options use
+    /// [`ClientBuilder::tls`](crate::ClientBuilder::tls) and `connect_async`.
     pub async fn connect_tls(addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientConfig) -> Result<AsyncClient, Error> {
-        Self::connect_tls_with(addr, server_name, tls, cs104::Config::default(), ClientConfig::default(), system_clock()).await
-    }
-
-    /// [`connect_tls`](Self::connect_tls) with a link configuration, a station configuration
-    /// and a clock. TCP connect and handshake are each bounded by the link's t0.
-    pub async fn connect_tls_with(
-        addr: impl ToSocketAddrs,
-        server_name: &str,
-        tls: &TlsClientConfig,
-        link: cs104::Config,
-        config: ClientConfig,
-        clock: impl Clock + Send + 'static,
-    ) -> Result<AsyncClient, Error> {
-        let core = Cs104Link::new(Role::Controlling, link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let stream = tokio::time::timeout(link.t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        stream.set_nodelay(true)?;
-        let stream = tls.connect_async(stream, server_name, link.t0).await?;
-        let station = ControllingStation::new(core, config, BoxedClock(Box::new(clock)));
-        Ok(AsyncClient { driver: TokioDriver::new(station, Box::new(stream)), backlog: VecDeque::new() })
+        crate::Client::builder().tls(server_name, tls.clone()).connect_async(addr).await
     }
 }
 

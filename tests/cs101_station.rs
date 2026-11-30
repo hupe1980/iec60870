@@ -29,9 +29,9 @@ struct Pair {
 impl Pair {
     fn new(master_link: Cs101Link, outstation_link: Cs101Link) -> Pair {
         let mut db = Database::new();
-        let _ = db.insert(CA, Ioa(100), true);
-        let _ = db.insert(CA, Ioa(101), false);
-        let _ = db.insert(CA, Ioa(200), 7i16);
+        db.insert(CA, Ioa(100), true);
+        db.insert(CA, Ioa(101), false);
+        db.insert(CA, Ioa(200), 7i16);
         let config = ServerConfig { profile: Profile::IEC101, end_of_initialization: None, ..ServerConfig::default() };
         let mut outstation = ControlledStation::new(db, config, clock);
         let group = outstation.add_group();
