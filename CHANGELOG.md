@@ -5,7 +5,7 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
-## Unreleased
+## 0.5.0 — 2026-12-03
 
 The application chooses the TLS crypto provider; `tls` links none.
 
