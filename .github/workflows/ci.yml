@@ -18,12 +18,13 @@ jobs:
           persist-credentials: false
       - name: Install Wireshark's stable dissector
         run: |
-          # Launchpad answers 503 at times; apt then silently falls back to Ubuntu's older tshark.
+          # Launchpad answers 503 at times; apt then fails a download or silently falls back to
+          # Ubuntu's older tshark.
           for attempt in 1 2 3 4 5; do
             sudo add-apt-repository --yes ppa:wireshark-dev/stable && apt-cache policy tshark | grep -q launchpadcontent && break
             sleep $((attempt * 15))
           done
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes tshark
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install --yes tshark
           version=$(tshark --version)
           echo "$version"
           grep -E '^TShark \(Wireshark\) (4\.([6-9]|[1-9][0-9])|[5-9])\.' <<<"$version" || { echo "::error::tshark 4.6+ required; the Wireshark PPA was unreachable"; exit 1; }
