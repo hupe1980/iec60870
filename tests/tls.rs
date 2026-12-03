@@ -61,7 +61,7 @@ fn anonymous_client(pki: &Pki) -> TlsClientConfig {
 fn the_profile_is_tls12_and_tls13_with_aead_suites_only() {
     let versions: Vec<_> = PROTOCOL_VERSIONS.iter().map(|v| v.version).collect();
     assert_eq!(versions, [rustls::ProtocolVersion::TLSv1_3, rustls::ProtocolVersion::TLSv1_2]);
-    let suites: Vec<&str> = CIPHER_SUITES.iter().map(|s| s.suite().as_str().unwrap()).collect();
+    let suites: Vec<&str> = CIPHER_SUITES.iter().map(|s| s.as_str().unwrap()).collect();
     assert_eq!(
         suites,
         [
@@ -76,8 +76,11 @@ fn the_profile_is_tls12_and_tls13_with_aead_suites_only() {
     );
     let pki = Pki::new();
     let server = server_cfg(&pki);
-    assert_eq!(server.rustls_config().crypto_provider().cipher_suites, CIPHER_SUITES);
-    assert_eq!(client_cfg(&pki).rustls_config().crypto_provider().cipher_suites.len(), CIPHER_SUITES.len());
+    let ids = |suites: &[rustls::SupportedCipherSuite]| suites.iter().map(rustls::SupportedCipherSuite::suite).collect::<Vec<_>>();
+    assert_eq!(ids(&server.rustls_config().crypto_provider().cipher_suites), CIPHER_SUITES);
+    assert_eq!(ids(&client_cfg(&pki).rustls_config().crypto_provider().cipher_suites), CIPHER_SUITES);
+    // No provider installed in this process: ring, which is not FIPS-approved.
+    assert!(!server.rustls_config().fips());
 }
 
 #[test]
@@ -119,8 +122,9 @@ fn mutual_handshake_then_startdt_and_an_asdu_over_tls() {
 
     let server_events = server_events.lock().unwrap();
     match &server_events[..] {
-        [SecurityEvent::Established { version, suite, peer_subject, .. }] => {
+        [SecurityEvent::Established { version, suite, key_exchange, peer_subject, .. }] => {
             assert_eq!(*version, "TLSv1_3");
+            assert_eq!(*key_exchange, "X25519");
             assert!(suite.starts_with("TLS13_AES_256_GCM"), "{suite}");
             assert!(peer_subject.as_deref().unwrap().contains("CN=master-1"));
         }

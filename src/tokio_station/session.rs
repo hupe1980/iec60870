@@ -170,6 +170,25 @@ impl SessionBuilder {
         tokio::spawn(Task { cfg: self, ops: ops_rx, ops_open: true, events, stop: stop_rx }.run());
         (Session { ops, stop: Arc::new(stop) }, SessionEvents { rx })
     }
+
+    /// Starts the session without a [`Session`] handle: the application can read events but
+    /// has nothing to send requests with, so a monitoring master cannot send a command.
+    /// Configured interrogations still run. Dropping the events ends the session.
+    ///
+    /// ```no_run
+    /// use iec60870::prelude::*;
+    /// use iec60870::Session;
+    ///
+    /// # async fn run() {
+    /// let mut events = Session::builder("10.0.0.5:2404").interrogate(CommonAddress(1)).listen();
+    /// while let Some(event) = events.next().await {
+    ///     println!("{event}");
+    /// }
+    /// # }
+    /// ```
+    pub fn listen(self) -> SessionEvents {
+        self.spawn().1
+    }
 }
 
 /// A controlling station that stays connected to one outstation.
@@ -196,6 +215,9 @@ impl SessionBuilder {
 /// }
 /// # drop(session); }
 /// ```
+///
+/// A monitoring master that must never send a command starts with
+/// [`SessionBuilder::listen`] and holds no `Session` at all.
 ///
 /// A request while the session is not connected fails at once with [`Error::NotStarted`];
 /// one in flight when the connection drops fails with the disconnect. Requests are never

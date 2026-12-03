@@ -49,7 +49,7 @@ without corresponding address bytes. `--help` describes all options.
 `frame` or `error` and a 1-based `input` number. Frames include `octets`, `format`,
 control fields and, when present, `asdu` with typed addresses, values, quality
 arrays and object metadata. Explanations appear in `explain`; unknown data is
-hex in `raw`. Station clock readings appear in `time_text`. If the station clock runs on UTC, pass `--utc` to also emit an RFC 3339 `time` for valid CP56 timestamps.
+hex in `raw`. Station clock readings appear in `time_text`. `--tz ZONE` names the station clock (`utc`, `cet-cest` or `±HH:MM`) and adds an RFC 3339 UTC `time` to each valid CP56 reading whose SU flag fits ZONE.
 Keys may be added; existing keys and types are stable within the release series.
 Diagnostics go to stderr. Exit status is 0 for success, 1 for input or runtime
 failure, and 2 for usage errors.
@@ -61,7 +61,7 @@ failure, and 2 for usage errors.
 | All | `--json`, `--color auto\|always\|never` | Emit JSON lines or control color in human output. |
 | `decode` | `--explain`, `--asdu`, `--profile`, `--link-addr` | Annotate bytes, force bare ASDU decoding or select framing. |
 | `decode`, `pcap` | `--cot`, `--ca`, `--ioa` | Set the encoded field widths in octets. |
-| `decode`, `pcap`, `client` | `--utc` | Interpret valid CP56 station timestamps as UTC in JSON. |
+| `decode`, `pcap`, `serial-monitor`, `client` | `--tz ZONE` | Read CP56 station times in ZONE and add the UTC instant to JSON. |
 | `pcap` | `--port`, `--summary`, `--profile` | Choose server ports, show totals or select ASDU defaults. |
 | `client` | `--ca`, `--timeout`, `--ca-width`, `--cot`, `--ioa`, `--profile` | Address a station, bound procedure waits or configure field widths. |
 | `client` | `--tls CA CERT KEY`, `--tls-server-name NAME` | Configure mutual TLS and the expected station identity. |
@@ -69,7 +69,7 @@ failure, and 2 for usage errors.
 | `client cmd` | `--direct`, `--time` | Skip the select or send the time-tagged command type. |
 | `sim` | `--demo` or `--points FILE` | Choose the initial process image. |
 | `sim` | `--check`, `--preview IOA KIND VALUE` | Validate the image or predict one command offline. |
-| `sim` | `--bind`, `--seed` | Select a listening socket or reproduce simulated point changes. |
+| `sim` | `--bind`, `--seed`, `--tz ZONE` | Select a listening socket, reproduce simulated point changes or publish local station time. |
 
 ## Follow a captured connection
 
@@ -83,7 +83,7 @@ iec60870 --json pcap session.pcapng --port 2404 --port 12404
 
 The default server port is 2404. Supplying ports replaces the default. Use `--cot`, `--ca` and `--ioa` when the capture uses custom address widths. JSON lines carry `kind` values of `apdu`, `connection` and `capture`. Add `--summary` to omit individual frames. For example, a checked capture with 105 packets reports `0 N(S) gaps, 0 TCP gaps, 0 skipped octets, 0 decode errors`. Capture totals count all packets in the file.
 
-The outer record’s `t` is elapsed capture time in seconds from the first timestamped packet. Inside decoded objects, `time_text` is the station reading. Pass `--utc` only when the source stations use UTC. This adds an RFC 3339 `time` to valid CP56 objects. A frame is timestamped when enough data becomes available to decode it. Simple packet blocks have no timestamp and appear as `null` in JSON. Retransmissions contribute only fresh bytes. When a gap persists to the queue limit, connection close or end of file, decoding resumes at the next recognizable frame. A missing STARTDT confirmation can indicate that recording began after the session started.
+The outer record’s `t` is elapsed capture time in seconds from the first timestamped packet. Inside decoded objects, `time_text` is the station reading; `--tz ZONE` adds its UTC `time`. A frame is timestamped when enough data becomes available to decode it. Simple packet blocks have no timestamp and appear as `null` in JSON. Retransmissions contribute only fresh bytes. When a gap persists to the queue limit, connection close or end of file, decoding resumes at the next recognizable frame. A missing STARTDT confirmation can indicate that recording began after the session started.
 
 Files are limited to 512 MiB, packets to 256 KiB, sessions to 1,024 and queued segments to 64 per direction. The final record counts fragments, truncated packets, unsupported link types and packets excluded by the session limit (`dropped_connection_packets`). IP fragments are skipped. Endpoints are displayed numerically and inspection operates entirely on the local file.
 
@@ -185,7 +185,7 @@ iec60870 --json client 127.0.0.1 watch --for 5s
 
 The target accepts a hostname, IPv4 address or bracketed IPv6 address with an optional port. The default port is 2404 for plain TCP and 19998 for mutual TLS. Use `--ca` for the station common address (default 1) and `--ca-width` for its encoded width. `--profile`, `--cot` and `--ioa` select the other ASDU decoding settings.
 
-`gi --group 1` requests one interrogation group (1–16). `ci --group 1` reads one counter group (1–4). For a broadcast GI or CI, each responding station sends its own termination. The CLI collects additional replies for one `--timeout` window after the first termination. A specific common address returns as soon as its reply completes. JSON queries emit one `point` record per value followed by a `done` record with the action, count and elapsed seconds. For a tagged point, `time_text` preserves the station clock reading and its flags. With `client HOST --utc`, valid CP56 readings also have an RFC 3339 `time` ending in `Z`. Untagged points omit both fields. Partial CP24 dates and invalid CP56 readings retain only `time_text`.
+`gi --group 1` requests one interrogation group (1–16). `ci --group 1` reads one counter group (1–4). For a broadcast GI or CI, each responding station sends its own termination. The CLI collects additional replies for one `--timeout` window after the first termination. A specific common address returns as soon as its reply completes. JSON queries emit one `point` record per value followed by a `done` record with the action, count and elapsed seconds. For a tagged point, `time_text` preserves the station clock reading and its flags. With `client HOST --tz ZONE`, valid CP56 readings also have an RFC 3339 UTC `time` ending in `Z`. Untagged points omit both fields. Partial CP24 dates and invalid CP56 readings retain only `time_text`.
 
 `watch` starts with a general interrogation. Use `--no-gi` for subsequent changes only. The selected common address filters point updates, including spontaneous changes. To watch every station on the connection, use the broadcast address for the configured width (65535 for two octets, 255 for one). A terminal shows a sorted, height-limited table with per-point update counts and recently updated points highlighted. The footer shows the average update rate and the latest link or procedure event. A pipe or `--json` streams one record at a time. The display retains up to 65,536 addresses and counts additional observations. Use `LINES` and `COLUMNS` to set display dimensions when needed.
 
@@ -228,10 +228,10 @@ Start the demo with `iec60870 sim --demo`, then run:
 
 ```sh
 iec60870 client 127.0.0.1 --ca 1 clock
-# CA 1 confirmed UTC clock synchronization
+# CA 1 confirmed utc clock synchronization
 ```
 
-The client samples the host's UTC wall clock and waits for the addressed station to confirm the request. Use this with stations configured for UTC. The simulator applies the offset to its own time tags. Its host clock stays unchanged.
+The client samples the host’s wall clock, in UTC or in the station’s `--tz ZONE`, and waits for the addressed station to confirm the request. Time-tagged commands use the same clock. The simulator applies the offset to its own time tags. Its host clock stays unchanged.
 
 With `--json`, success produces one record, for example `{"kind":"done","action":"clock","ca":1,"seconds":0.002}`. A broadcast address exits with status 2 before connecting. A negative station reply exits with status 3. A connection or confirmation timeout exits with status 4.
 

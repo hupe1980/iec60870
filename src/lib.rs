@@ -48,6 +48,7 @@
 //! | `tokio` | Tokio clients and servers, and the reconnecting `Session` |
 //! | `file-transfer` | Station file transfers and in-memory record storage |
 //! | `file-store-fs` | Directory-backed record storage |
+//! | `serde` | `TimeZone` (de)serialization as text |
 //! | `cli` | Frame and capture inspection, station simulator and IEC 104 client |
 #![no_std]
 #![forbid(unsafe_code)]

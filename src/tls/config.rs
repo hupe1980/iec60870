@@ -11,7 +11,7 @@ use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedCipherSuite, SupportedProtocolVersion};
+use rustls::{CipherSuite, ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
 
 use super::error::{SecurityEvent, TlsError};
 
@@ -19,20 +19,31 @@ use super::error::{SecurityEvent, TlsError};
 pub const PROTOCOL_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
 /// The cipher suites the crate's configurations offer, in preference order: the AEAD suites
-/// of the IEC 62351-3 / 62351-4 lists that rustls implements.
-pub const CIPHER_SUITES: &[SupportedCipherSuite] = &[
-    ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
-    ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-    ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-    ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-    ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-    ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-    ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+/// of the IEC 62351-3 / 62351-4 lists that rustls implements. Taken from the crypto provider
+/// in use; a FIPS provider leaves out CHACHA20-POLY1305.
+pub const CIPHER_SUITES: &[CipherSuite] = &[
+    CipherSuite::TLS13_AES_256_GCM_SHA384,
+    CipherSuite::TLS13_AES_128_GCM_SHA256,
+    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 ];
 
-/// The `ring` provider restricted to [`CIPHER_SUITES`].
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider { cipher_suites: CIPHER_SUITES.to_vec(), ..ring::default_provider() })
+/// The process's installed provider (`CryptoProvider::install_default`), else `ring`.
+fn provider() -> Result<Arc<CryptoProvider>, TlsError> {
+    restrict(CryptoProvider::get_default().map_or_else(ring::default_provider, |p| CryptoProvider::clone(p)))
+}
+
+/// `provider` with only its [`CIPHER_SUITES`], in that order; its key exchange groups, in its
+/// own preference order, stay as they are.
+fn restrict(provider: CryptoProvider) -> Result<Arc<CryptoProvider>, TlsError> {
+    let cipher_suites: Vec<_> = CIPHER_SUITES.iter().filter_map(|id| provider.cipher_suites.iter().find(|s| s.suite() == *id).copied()).collect();
+    if cipher_suites.is_empty() {
+        return Err(TlsError::Config("the crypto provider implements none of the IEC 62351-3 cipher suites".into()));
+    }
+    Ok(Arc::new(CryptoProvider { cipher_suites, ..provider }))
 }
 
 pub(crate) type EventHook = Arc<dyn Fn(&SecurityEvent) + Send + Sync>;
@@ -113,7 +124,7 @@ impl Pem<'_> {
 /// The server's certificate is verified against the trust anchors and against the name (or
 /// IP address) the client dials, and the client presents its own certificate — mutual
 /// authentication is the only mode. TLS 1.3 and 1.2 with the AEAD suites of
-/// [`CIPHER_SUITES`]; the `ring` provider, passed to this configuration only.
+/// [`CIPHER_SUITES`], over the process's crypto provider (see [the module docs](super)).
 ///
 /// ```no_run
 /// use iec60870::tls::TlsClientConfig;
@@ -142,7 +153,7 @@ impl TlsClientConfig {
     }
 
     fn build(ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let config = ClientConfig::builder_with_provider(provider())
+        let config = ClientConfig::builder_with_provider(provider()?)
             .with_protocol_versions(PROTOCOL_VERSIONS)
             .map_err(|e| TlsError::Config(e.to_string()))?
             .with_root_certificates(ca.roots()?)
@@ -152,7 +163,7 @@ impl TlsClientConfig {
     }
 
     /// Uses a rustls configuration built by the application — for certificate pinning, CRLs,
-    /// a hardware key or another crypto provider. The crate adds nothing to it.
+    /// or a hardware key. The crate adds nothing to it.
     pub fn from_rustls(config: Arc<ClientConfig>) -> Self {
         TlsClientConfig { config, on_event: None }
     }
@@ -184,7 +195,7 @@ impl fmt::Debug for TlsClientConfig {
 ///
 /// A client without a certificate, or with one that does not chain to the trust anchors, is
 /// refused during the handshake, before any 104 frame. TLS 1.3 and 1.2 with the AEAD suites of
-/// [`CIPHER_SUITES`]; the `ring` provider, passed to this configuration only.
+/// [`CIPHER_SUITES`], over the process's crypto provider (see [the module docs](super)).
 ///
 /// ```no_run
 /// use iec60870::tls::TlsServerConfig;
@@ -211,7 +222,7 @@ impl TlsServerConfig {
     }
 
     fn build(ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let provider = provider();
+        let provider = provider()?;
         let verifier = WebPkiClientVerifier::builder_with_provider(ca.roots()?, Arc::clone(&provider)).build().map_err(|e| TlsError::Config(e.to_string()))?;
         let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(PROTOCOL_VERSIONS)
@@ -250,5 +261,27 @@ impl fmt::Debug for TlsServerConfig {
 pub(crate) fn emit(hook: Option<&EventHook>, event: impl FnOnce() -> SecurityEvent) {
     if let Some(hook) = hook {
         hook(&event());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn restricts_any_provider_to_the_profile_suites() {
+        let mut wide = ring::default_provider();
+        wide.cipher_suites.reverse();
+        let restricted = restrict(wide).unwrap();
+        assert_eq!(restricted.cipher_suites.iter().map(rustls::SupportedCipherSuite::suite).collect::<Vec<_>>(), CIPHER_SUITES);
+        assert_eq!(restricted.kx_groups.len(), ring::default_provider().kx_groups.len());
+
+        let mut partial = ring::default_provider();
+        partial.cipher_suites.retain(|s| s.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        assert_eq!(restrict(partial).unwrap().cipher_suites.len(), CIPHER_SUITES.len() - 1);
+
+        let none = CryptoProvider { cipher_suites: Vec::new(), ..ring::default_provider() };
+        assert!(matches!(restrict(none), Err(TlsError::Config(m)) if m.contains("62351-3")));
     }
 }

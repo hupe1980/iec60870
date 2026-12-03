@@ -33,6 +33,9 @@ pub struct Options {
     /// Local socket address (default 127.0.0.1:2404). Port 0 selects an available port.
     #[arg(long, default_value = "127.0.0.1:2404")]
     bind: std::net::SocketAddr,
+    /// Publish station time in ZONE (utc, cet-cest or ±HH:MM), SU set in summer (default utc).
+    #[arg(long, value_name = "ZONE")]
+    tz: Option<iec60870::TimeZone>,
     /// Seed for reproducible simulated point changes (default 1).
     #[arg(long)]
     seed: Option<u64>,

@@ -101,7 +101,7 @@ pub fn frames(options: &Decode, mut bytes: &[u8], mut emit: impl FnMut(Record, &
                     },
                 )
             })?;
-            record.asdu(&asdu, &profile, payload, options.utc);
+            record.asdu(&asdu, &profile, payload, options.tz);
         }
         if footer {
             record.field(1, "checksum", "verified link checksum");

@@ -220,8 +220,10 @@ pub(super) fn serve(o: &Options, config: Config, points: usize, commands: usize,
         }
     }
     let bind = o.bind;
-    let server =
-        Server::bind(bind, db).map_err(|e| io::Error::other(format!("cannot bind {bind}: {e}. Choose another local address or use --bind 127.0.0.1:0")))?;
+    let server = Server::builder()
+        .clock(o.tz.unwrap_or_default().clock(SystemClock))
+        .bind(bind, db)
+        .map_err(|e| io::Error::other(format!("cannot bind {bind}: {e}. Choose another local address or use --bind 127.0.0.1:0")))?;
     let addr = server.local_addr()?;
     let handler = Handler { policies };
     let handle = server.spawn(handler)?;

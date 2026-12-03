@@ -247,3 +247,33 @@ async fn dropping_the_event_stream_ends_the_session() {
     assert!(matches!(session.read(CA, Ioa(100)).await, Err(Error::NotStarted)));
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listen_only_session_interrogates_and_ends_with_its_stream() {
+    let (addr, handle) = outstation("127.0.0.1:0").await;
+    let mut events = Session::builder(addr).interrogate(CA).listen();
+    assert_eq!(points(&until(&mut events, complete).await), 2);
+    drop(events);
+    for _ in 0..100 {
+        if handle.connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(handle.connections(), 0);
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listen_only_session_dropped_before_connecting_stops_trying() {
+    let addr = free_port().await;
+    let mut events = Session::builder(addr).backoff(QUICK).listen();
+    until(&mut events, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
+    drop(events);
+    // Once the task is gone nothing connects, even after the outstation appears.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, handle) = outstation(&addr.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(handle.connections(), 0);
+    handle.shutdown();
+}

@@ -57,6 +57,8 @@ while let Some(event) = events.next().await {
 
 `SessionEvents` also implements `futures_core::Stream`. Clones of `session` send `read`, `interrogate`, `clock_sync`, `command` and `select_and_execute` from any task, and each resolves with its outcome. A request fails at once while the session is disconnected, and fails with the disconnect if the connection drops mid-request. Requests are never sent again on a later connection. The event queue is bounded (`event_capacity`, default 1024): a consumer that stops reading pauses reading from the outstation instead of growing memory. `cargo run --features tokio --example session` runs a complete monitor.
 
+A monitoring master that must never send calls `.listen()` instead of `.spawn()`: it gets only the events, and dropping them ends the session.
+
 For a non-default link, station configuration, clock or TLS, start from `Client::builder()`. The same builder ends in `connect` (blocking), `connect_async` (one Tokio connection) or `session(addr)`.
 
 ## Time tags and time zones
@@ -64,11 +66,12 @@ For a non-default link, station configuration, clock or TLS, start from `Client:
 `Database::insert` sends spontaneous events with a CP56Time2a time tag, so a short float goes out as `M_ME_TF_1`. Use `.time_format(TimeFormat::None)` to send `M_ME_NC_1` instead. CP56Time2a carries no offset. If the stations agree on local time, `TimeZone::CentralEurope` reads the summer-time (SU) flag to choose between UTC+1 and UTC+2, and sets the flag by the EU rule:
 
 ```rust
-let utc_millis = point.time.and_then(|t| t.to_unix_millis_in(TimeZone::CentralEurope));
-let clock = TimeZone::CentralEurope.clock(SystemClock); // a station that publishes local time
+let zone: TimeZone = "cet-cest".parse()?; // or utc, +05:30; serde with feature `serde`
+let utc_millis = point.time.and_then(|t| t.to_unix_millis_strict_in(zone));
+let clock = zone.clock(SystemClock); // a station that publishes local time
 ```
 
-`TimeZone::Fixed(minutes)` covers zones without summer time.
+`to_unix_millis_strict_in` gives no instant when SU contradicts the calendar. `to_unix_millis_in` trusts SU, for stations whose flag is wrong. `TimeZone::Fixed(minutes)` covers zones without summer time.
 
 ## Test a monitor-only client
 

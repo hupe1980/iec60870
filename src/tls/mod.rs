@@ -29,17 +29,24 @@
 //!
 //! # Implementation
 //!
-//! rustls with the `ring` crypto provider (no OpenSSL; `ring` builds with a C compiler alone,
-//! on every target rustls supports). The provider is given to each configuration, never
-//! installed process-wide, so an application that uses another provider elsewhere is not
-//! affected. [`TlsClientConfig::from_rustls`] and [`TlsServerConfig::from_rustls`] accept a
-//! configuration the application built itself — certificate pinning, revocation lists, a
-//! hardware key, another provider.
+//! rustls; no OpenSSL. The configurations from PEM use the crypto provider the application
+//! installed for the process, else `ring`:
 //!
-//! Offered: TLS 1.3 and TLS 1.2 ([`PROTOCOL_VERSIONS`]), the suites of [`CIPHER_SUITES`]
-//! (TLS 1.3 AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305; TLS 1.2 ECDHE-ECDSA and ECDHE-RSA with
-//! AES-256-GCM and AES-128-GCM), key exchange over X25519, P-256 and P-384. The registered port
-//! is [`DEFAULT_TLS_PORT`](crate::cs104::DEFAULT_TLS_PORT) (19998).
+//! ```ignore
+//! // aws-lc-rs: post-quantum X25519MLKEM768 first for TLS 1.3; with its `fips` feature, FIPS.
+//! rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+//! ```
+//!
+//! From that provider they take only the suites of [`CIPHER_SUITES`] (TLS 1.3 AES-256-GCM,
+//! AES-128-GCM, CHACHA20-POLY1305; TLS 1.2 ECDHE-ECDSA and ECDHE-RSA with AES-256-GCM and
+//! AES-128-GCM) and fail to build if it has none; key exchange groups, signature verification
+//! and the client-certificate verifier are the provider's own, in its preference order
+//! (`ring`: X25519, P-256, P-384). Versions: TLS 1.3 and 1.2 ([`PROTOCOL_VERSIONS`]). Every
+//! [`SecurityEvent::Established`] names the negotiated key exchange group, and
+//! `rustls_config().fips()` says whether a configuration is FIPS-approved.
+//! [`TlsClientConfig::from_rustls`] and [`TlsServerConfig::from_rustls`] accept a configuration
+//! the application built itself — certificate pinning, revocation lists, a hardware key. The
+//! registered port is [`DEFAULT_TLS_PORT`](crate::cs104::DEFAULT_TLS_PORT) (19998).
 //!
 //! # Deviations from IEC 62351-3 (PIXIT)
 //!

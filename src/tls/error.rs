@@ -141,8 +141,8 @@ impl TlsError {
 ///
 /// fn log(event: &SecurityEvent) {
 ///     match event {
-///         SecurityEvent::Established { peer, version, suite, peer_subject, .. } => {
-///             println!("TLS {version} {suite} with {peer} ({})", peer_subject.as_deref().unwrap_or("-"));
+///         SecurityEvent::Established { peer, version, suite, key_exchange, peer_subject, .. } => {
+///             println!("TLS {version} {suite} {key_exchange} with {peer} ({})", peer_subject.as_deref().unwrap_or("-"));
 ///         }
 ///         SecurityEvent::Rejected { peer, error, .. } => eprintln!("refused {peer}: {error}"),
 ///         _ => {}
@@ -160,6 +160,8 @@ pub enum SecurityEvent {
         version: &'static str,
         /// The negotiated cipher suite, e.g. `"TLS13_AES_256_GCM_SHA384"`.
         suite: &'static str,
+        /// The negotiated key exchange group, e.g. `"X25519MLKEM768"` or `"secp256r1"`.
+        key_exchange: &'static str,
         /// The subject of the peer's end-entity certificate, e.g. `"CN=master-1, O=Grid"`.
         peer_subject: Option<String>,
     },

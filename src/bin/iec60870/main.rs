@@ -59,9 +59,10 @@ struct Decode {
     /// Annotate the byte offsets and fields in each frame.
     #[arg(long)]
     explain: bool,
-    /// Interpret valid CP56 station clock readings as UTC in JSON.
-    #[arg(long)]
-    utc: bool,
+    /// Read CP56 station times in ZONE (utc, cet-cest or ±HH:MM) and add each as a UTC
+    /// instant to the JSON; a time whose SU flag contradicts ZONE gets none.
+    #[arg(long, value_name = "ZONE")]
+    tz: Option<iec60870::TimeZone>,
     #[command(flatten)]
     profile: ProfileArgs,
     /// FT 1.2 link address width, in octets.

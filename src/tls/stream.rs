@@ -36,6 +36,7 @@ pub(crate) fn established(conn: &rustls::CommonState, peer: SocketAddr) -> Secur
         peer,
         version: version(conn),
         suite: suite(conn),
+        key_exchange: conn.negotiated_key_exchange_group().and_then(|g| g.name().as_str()).unwrap_or("unknown"),
         peer_subject: conn.peer_certificates().and_then(<[_]>::first).and_then(|c| subject(c)),
     }
 }

@@ -217,13 +217,13 @@ fn saturated_connection_table_keeps_reused_tuple_out_of_old_session() {
 }
 
 #[test]
-fn utc_qualifies_only_valid_station_times_and_preserves_capture_time() {
+fn a_zone_qualifies_only_valid_station_times_and_preserves_capture_time() {
     let frame = [0x68, 21, 0, 0, 0, 0, 30, 1, 3, 0, 1, 0, 100, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0];
     let mut invalid = frame;
     invalid[18] = 0x80;
     let bytes = classic(&[ethernet(20, &frame, true, 9000), ethernet(43, &invalid, true, 9000)], false, false);
     let local = records(&inspect(&bytes, &["--json"]));
-    let utc = records(&inspect(&bytes, &["--json", "--utc"]));
+    let utc = records(&inspect(&bytes, &["--json", "--tz", "utc"]));
     assert_eq!(utc[0]["t"], local[0]["t"]);
     assert_eq!(local[0]["asdu"]["objects"][0]["time_text"], "2000-01-01 00:00:00.000");
     assert!(local[0]["asdu"]["objects"][0].get("time").is_none());

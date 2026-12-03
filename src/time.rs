@@ -371,6 +371,10 @@ impl fmt::Debug for Cp56Time2a {
 /// 01:00 UTC on the last Sunday of March to 01:00 UTC on the last Sunday of October). Other
 /// zones with summer time need their own [`Clock`] and conversion.
 ///
+/// As text — [`FromStr`](core::str::FromStr), [`Display`](fmt::Display) and, with the `serde`
+/// feature, (de)serialization — a zone is `utc`, `cet-cest` or an offset `±HH:MM` of at most
+/// 14 hours, so a commissioning file says `clock = "cet-cest"`.
+///
 /// ```
 /// use iec60870::time::{Cp56Time2a, DateTime, TimeZone};
 ///
@@ -431,6 +435,80 @@ impl TimeZone {
     }
 }
 
+impl fmt::Display for TimeZone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            TimeZone::Utc => f.write_str("utc"),
+            TimeZone::CentralEurope => f.write_str("cet-cest"),
+            TimeZone::Fixed(m) => {
+                let sign = if m < 0 { '-' } else { '+' };
+                let m = m.unsigned_abs();
+                write!(f, "{sign}{:02}:{:02}", m / 60, m % 60)
+            }
+        }
+    }
+}
+
+impl core::str::FromStr for TimeZone {
+    type Err = ParseTimeZoneError;
+
+    /// `utc`, `cet-cest` (either in any case) or `±HH:MM` up to `±14:00`; `-00:00` is refused.
+    fn from_str(s: &str) -> Result<Self, ParseTimeZoneError> {
+        if s.eq_ignore_ascii_case("utc") {
+            return Ok(TimeZone::Utc);
+        }
+        if s.eq_ignore_ascii_case("cet-cest") {
+            return Ok(TimeZone::CentralEurope);
+        }
+        let &[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = s.as_bytes() else { return Err(ParseTimeZoneError) };
+        let digit = |b: u8| b.is_ascii_digit().then(|| i16::from(b - b'0')).ok_or(ParseTimeZoneError);
+        let (hours, minutes) = (digit(h1)? * 10 + digit(h2)?, digit(m1)? * 10 + digit(m2)?);
+        let total = hours * 60 + minutes;
+        if minutes > 59 || total > 14 * 60 || (sign == b'-' && total == 0) {
+            return Err(ParseTimeZoneError);
+        }
+        Ok(TimeZone::Fixed(if sign == b'-' { -total } else { total }))
+    }
+}
+
+/// Text that is not a [`TimeZone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseTimeZoneError;
+
+impl fmt::Display for ParseTimeZoneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(ZONE_FORMS)
+    }
+}
+
+impl core::error::Error for ParseTimeZoneError {}
+
+const ZONE_FORMS: &str = "expected utc, cet-cest or an offset +HH:MM / -HH:MM of at most 14:00";
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for TimeZone {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TimeZone {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = TimeZone;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("utc, cet-cest or an offset +HH:MM / -HH:MM of at most 14:00")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<TimeZone, E> {
+                v.parse().map_err(|_| E::invalid_value(serde::de::Unexpected::Str(v), &self))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 /// A [`Clock`] publishing local time; from [`TimeZone::clock`].
 #[derive(Clone, Copy, Debug)]
 pub struct ZonedClock<C> {
@@ -448,13 +526,31 @@ impl<C: Clock> Clock for ZonedClock<C> {
 impl Cp56Time2a {
     /// The UTC instant this tag names when it carries `zone`'s local time, in milliseconds since
     /// 1970-01-01; `None` if IV is set, a field is outside the calendar, or the offset is out
-    /// of range.
+    /// of range. Trusts SU: a summer tag with SU clear reads one hour late. For stations whose
+    /// SU flag is reliable, prefer [`to_unix_millis_strict_in`](Self::to_unix_millis_strict_in).
     pub fn to_unix_millis_in(&self, zone: TimeZone) -> Option<u64> {
         if self.is_invalid() {
             return None;
         }
         let local = i64::try_from(self.to_unix_millis()?).ok()?;
         u64::try_from(local - zone.offset_millis(self.is_summer_time())?).ok()
+    }
+
+    /// Like [`to_unix_millis_in`](Self::to_unix_millis_in), but `None` when SU is not what
+    /// `zone` writes at the resulting instant: SU clear in summer or set in winter, a local time
+    /// skipped at the spring change, or SU set in a zone without summer time.
+    ///
+    /// ```
+    /// use iec60870::time::{Cp56Time2a, DateTime, TimeZone};
+    ///
+    /// let july = Cp56Time2a::from_date_time(DateTime::new(2026, 7, 1, 14, 0, 0, 0)).unwrap();
+    /// let ce = TimeZone::CentralEurope;
+    /// assert!(july.with_summer_time(true).to_unix_millis_strict_in(ce).is_some());
+    /// assert_eq!(july.to_unix_millis_strict_in(ce), None); // SU clear in July
+    /// ```
+    pub fn to_unix_millis_strict_in(&self, zone: TimeZone) -> Option<u64> {
+        let millis = self.to_unix_millis_in(zone)?;
+        (zone.is_summer_at(millis) == self.is_summer_time()).then_some(millis)
     }
 
     /// The tag carrying `zone`'s local time for the UTC instant `millis`, SU set in summer;
@@ -756,6 +852,54 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn strict_conversion_refuses_su_the_calendar_contradicts() {
+        let ce = TimeZone::CentralEurope;
+        let utc = |y, mo, d, h, mi| DateTime::new(y, mo, d, h, mi, 0, 0).to_unix_millis().unwrap();
+        let local = |mo, d, h, mi, su| Cp56Time2a::from_date_time(DateTime::new(2026, mo, d, h, mi, 0, 0)).unwrap().with_summer_time(su);
+        assert_eq!(local(7, 1, 14, 0, true).to_unix_millis_strict_in(ce), Some(utc(2026, 7, 1, 12, 0)));
+        assert_eq!(local(7, 1, 14, 0, false).to_unix_millis_strict_in(ce), None);
+        assert_eq!(local(7, 1, 14, 0, false).to_unix_millis_in(ce), Some(utc(2026, 7, 1, 13, 0)));
+        assert_eq!(local(1, 15, 13, 0, true).to_unix_millis_strict_in(ce), None);
+        // 02:30 on the spring change day never happens.
+        assert_eq!(local(3, 29, 2, 30, true).to_unix_millis_strict_in(ce), None);
+        assert_eq!(local(3, 29, 2, 30, false).to_unix_millis_strict_in(ce), None);
+        // 02:30 on the autumn change day happens twice; SU tells which.
+        let first = local(10, 25, 2, 30, true).to_unix_millis_strict_in(ce).unwrap();
+        let second = local(10, 25, 2, 30, false).to_unix_millis_strict_in(ce).unwrap();
+        assert_eq!(second - first, 3_600_000);
+        for zone in [TimeZone::Utc, TimeZone::Fixed(60)] {
+            assert_eq!(local(7, 1, 14, 0, true).to_unix_millis_strict_in(zone), None);
+            assert!(local(7, 1, 14, 0, false).to_unix_millis_strict_in(zone).is_some());
+        }
+        assert_eq!(local(7, 1, 14, 0, true).with_invalid(true).to_unix_millis_strict_in(ce), None);
+    }
+
+    #[test]
+    fn time_zone_text_round_trips_and_refuses_the_rest() {
+        for text in ["utc", "cet-cest", "+01:00", "-05:30", "+00:00", "+14:00", "-14:00"] {
+            let zone: TimeZone = text.parse().unwrap();
+            assert_eq!(zone.to_string(), text);
+        }
+        assert_eq!("UTC".parse(), Ok(TimeZone::Utc));
+        assert_eq!("+05:45".parse(), Ok(TimeZone::Fixed(345)));
+        for bad in ["+15:00", "+14:01", "1:00", "01:00", "CET", "+01:60", "-00:00", "", "+1:00", "+01:00 ", "+٠١:00"] {
+            assert_eq!(bad.parse::<TimeZone>(), Err(ParseTimeZoneError), "{bad:?}");
+        }
+        assert!(ParseTimeZoneError.to_string().contains("cet-cest"));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn time_zone_deserializes_from_its_text() {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{Error, StrDeserializer};
+        let de = |s: &'static str| -> StrDeserializer<'static, Error> { s.into_deserializer() };
+        assert_eq!(<TimeZone as serde::Deserialize>::deserialize(de("cet-cest")), Ok(TimeZone::CentralEurope));
+        assert_eq!(<TimeZone as serde::Deserialize>::deserialize(de("-03:30")), Ok(TimeZone::Fixed(-210)));
+        assert!(<TimeZone as serde::Deserialize>::deserialize(de("+14:01")).is_err());
+    }
 
     #[test]
     fn central_europe_follows_su_and_the_eu_rule() {

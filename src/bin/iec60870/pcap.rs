@@ -28,9 +28,10 @@ pub struct Options {
     /// TCP server port (repeatable; default 2404).
     #[arg(long = "port", default_value = "2404")]
     ports: Vec<u16>,
-    /// Interpret valid CP56 station clock readings as UTC in JSON.
-    #[arg(long)]
-    utc: bool,
+    /// Read CP56 station times in ZONE (utc, cet-cest or ±HH:MM) and add each as a UTC
+    /// instant to the JSON; a time whose SU flag contradicts ZONE gets none.
+    #[arg(long, value_name = "ZONE")]
+    tz: Option<iec60870::TimeZone>,
     /// Print connection and capture totals only.
     #[arg(long)]
     summary: bool,
@@ -126,7 +127,7 @@ struct Output<'a, W> {
     json: bool,
     color: bool,
     summary: bool,
-    utc: bool,
+    tz: Option<iec60870::TimeZone>,
     profile: Profile,
 }
 impl<W: Write> Output<'_, W> {
@@ -160,7 +161,7 @@ impl<W: Write> Output<'_, W> {
                     Ok(a) => {
                         *c.types.entry(a.type_id().name().map_or_else(|| a.type_id().to_string(), str::to_owned)).or_default() += 1;
                         if !self.summary {
-                            rec.asdu(&a, &self.profile, apdu.asdu, self.utc);
+                            rec.asdu(&a, &self.profile, apdu.asdu, self.tz);
                         }
                     }
                     Err(e) => {
@@ -366,7 +367,7 @@ pub fn run(options: &Options, json_output: bool, color: bool, writer: &mut impl 
         return Err(capture::invalid("capture exceeds 512 MiB"));
     }
     let mut capture = Capture::default();
-    let mut out = Output { writer, json: json_output, color, summary: options.summary, utc: options.utc, profile: options.profile.resolve(AddressWidth::One) };
+    let mut out = Output { writer, json: json_output, color, summary: options.summary, tz: options.tz, profile: options.profile.resolve(AddressWidth::One) };
     capture::read(&bytes, |p| capture.accept(p, &options.ports, &mut out))?;
     for c in &mut capture.sessions {
         for dir in 0..2 {

@@ -146,17 +146,30 @@ fn truncated_remainder_and_unterminated_overflow() {
 }
 
 #[test]
-fn timestamps_require_an_explicit_utc_clock() {
-    // Single point, IOA 100, at 2000-01-01 00:00:00.000 on the station clock.
-    let input = "1e01030001006400000100000000010100";
-    for (flag, utc) in [("--utc", true), ("--explain", false)] {
-        let output = run(&["decode", "--asdu", "--json", flag, input], b"");
+fn timestamps_become_instants_only_in_a_named_zone() {
+    // Single point, IOA 100, at 2026-07-01 14:00:00.000 on the station clock, with and without SU.
+    let summer = "1e010300010064000001000000".to_owned() + "8e01071a";
+    let no_su = "1e010300010064000001000000".to_owned() + "0e01071a";
+    for (input, args, time) in [
+        (&summer, &["--tz", "cet-cest"][..], Some("2026-07-01T12:00:00.000Z")),
+        (&no_su, &["--tz", "cet-cest"], None),
+        (&no_su, &["--tz", "utc"], Some("2026-07-01T14:00:00.000Z")),
+        (&no_su, &["--tz", "+05:30"], Some("2026-07-01T08:30:00.000Z")),
+        (&summer, &["--explain"], None),
+    ] {
+        let mut argv = vec!["decode", "--asdu", "--json"];
+        argv.extend_from_slice(args);
+        argv.push(input);
+        let output = run(&argv, b"");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let frame: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let point = &frame["asdu"]["objects"][0];
-        assert_eq!(point["time_text"], "2000-01-01 00:00:00.000");
-        assert_eq!(point.get("time").and_then(|v| v.as_str()), utc.then_some("2000-01-01T00:00:00.000Z"));
+        assert!(point["time_text"].as_str().unwrap().starts_with("2026-07-01 14:00:00.000"));
+        assert_eq!(point.get("time").and_then(|v| v.as_str()), time, "{args:?}");
     }
+    let refused = run(&["decode", "--tz", "CET", &summer], b"");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cet-cest"));
 }
 
 #[test]

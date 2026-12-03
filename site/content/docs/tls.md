@@ -30,6 +30,16 @@ For a Tokio service that stays connected, call `Client::builder().tls("rtu.examp
 
 On the outstation, load its identity with `TlsServerConfig::from_pem_files` and pass it to `Server::builder().tls(config)` before binding. Set `on_event` before connecting or binding to record accepted and rejected handshakes. The built-in PEM configurations negotiate TLS 1.2 or 1.3 and require peer authentication.
 
+## Crypto provider: FIPS and post-quantum
+
+The PEM configurations use the crypto provider installed for the process, else `ring`. Install aws-lc-rs once at startup for post-quantum X25519MLKEM768 key exchange over TLS 1.3. With aws-lc-rs's `fips` feature, the same line gives FIPS:
+
+```rust
+rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+```
+
+Either way, only the IEC 62351-3 suites in `tls::CIPHER_SUITES` are offered. `SecurityEvent::Established` names the negotiated `key_exchange`, and `config.rustls_config().fips()` reports FIPS status.
+
 ## Tested interoperability
 
 The integration suite runs lib60870-C with mbedTLS 3.6.6 as both master and outstation. It checks STARTDT, general interrogation and command completion with each peer restricted to TLS 1.2 and then TLS 1.3. The peer trusts a temporary CA and uses ECDSA P-256 certificates.

@@ -143,7 +143,7 @@ fn render() -> String {
     let versions: Vec<_> = tls::PROTOCOL_VERSIONS.iter().map(|v| format!("`{:?}`", v.version)).collect();
     writeln!(out, "{}.\n\nOffered cipher suites in preference order\n", versions.join(", ")).unwrap();
     for suite in tls::CIPHER_SUITES {
-        writeln!(out, "- `{:?}`", suite.suite()).unwrap();
+        writeln!(out, "- `{suite:?}`").unwrap();
     }
     out.push('\n');
     table(&mut out, "TLS profile deviations", include_str!("../src/tls/deviations.md"));

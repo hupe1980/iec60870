@@ -38,13 +38,13 @@ impl<'a> Destination<'a> {
     }
 }
 
-pub(super) fn list(client: &mut Client, ca: CommonAddress, utc: bool, json_output: bool, out: &mut impl Write) -> io::Result<bool> {
+pub(super) fn list(client: &mut Client, ca: CommonAddress, tz: Option<iec60870::TimeZone>, json_output: bool, out: &mut impl Write) -> io::Result<bool> {
     let files = client.files(ca).map_err(io::Error::other)?;
     for file in &files {
         if json_output {
             let mut record = json!({"kind":"file","ca":ca.0,"ioa":file.ioa.0,"name":file.name.0,"bytes":file.length,"status":file.status.0});
             if let Some(fields) = record.as_object_mut() {
-                render::time_fields(fields, Timestamp::Cp56(file.created), utc);
+                render::time_fields(fields, Timestamp::Cp56(file.created), tz);
             }
             writeln!(out, "{record}")?;
         } else {

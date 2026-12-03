@@ -45,7 +45,7 @@ impl Record {
         self.meta.insert("raw".into(), json!(value));
         self.field(bytes.len(), "raw", "uninterpreted link user data");
     }
-    pub fn asdu(&mut self, a: &Asdu, p: &Profile, bytes: &[u8], utc: bool) {
+    pub fn asdu(&mut self, a: &Asdu, p: &Profile, bytes: &[u8], tz: Option<iec60870::TimeZone>) {
         let base = self.offset;
         let id = a.type_id();
         let cot = a.cot;
@@ -68,13 +68,13 @@ impl Record {
                 if let Some(time) = point.time {
                     let _ = write!(text, " at {time}");
                 }
-                (text, point_json(point, utc))
+                (text, point_json(point, tz))
             } else {
                 let mut text = element(&a.objects, i, data);
                 let mut object = json!({"ioa":ioa.0,"text":text});
                 if let (Some(time), Some(fields)) = (system_time(&a.objects, i), object.as_object_mut()) {
                     let _ = write!(text, " at {time}");
-                    time_fields(fields, time, utc);
+                    time_fields(fields, time, tz);
                 }
                 (text, object)
             };
@@ -147,7 +147,7 @@ pub(super) fn value_json(value: Value) -> Json {
         _ => json!(value.to_string()),
     }
 }
-pub(super) fn point_json(p: &Point, utc: bool) -> Json {
+pub(super) fn point_json(p: &Point, tz: Option<iec60870::TimeZone>) -> Json {
     let value = value_json(p.value);
     let flags = match p.value {
         Value::ProtectionEvent(v) => v.event.quality().to_string(),
@@ -168,17 +168,15 @@ pub(super) fn point_json(p: &Point, utc: bool) -> Json {
             fields.insert("value_text".into(), json!(v.value.to_string()));
         }
         if let Some(time) = p.time {
-            time_fields(fields, time, utc);
+            time_fields(fields, time, tz);
         }
     }
     obj
 }
-pub(super) fn time_fields(fields: &mut serde_json::Map<String, Json>, time: Timestamp, utc: bool) {
+pub(super) fn time_fields(fields: &mut serde_json::Map<String, Json>, time: Timestamp, tz: Option<iec60870::TimeZone>) {
     fields.insert("time_text".into(), json!(time.to_string()));
-    if utc
-        && let Timestamp::Cp56(t) = time
-        && !t.is_invalid()
-        && let Some(d) = t.to_date_time()
+    if let (Some(zone), Timestamp::Cp56(t)) = (tz, time)
+        && let Some(d) = t.to_unix_millis_strict_in(zone).and_then(iec60870::DateTime::from_unix_millis)
     {
         fields.insert(
             "time".into(),

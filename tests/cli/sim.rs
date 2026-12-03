@@ -407,17 +407,17 @@ fn previews_use_station_scoped_status_and_wire_value_ranges() {
 }
 
 #[test]
-fn watch_scopes_points_to_the_requested_station_and_qualifies_time_on_request() {
+fn watch_scopes_points_to_the_requested_station_and_reads_time_in_the_simulator_zone() {
     let mut file = NamedTempFile::new().unwrap();
     for ca in [1, 2] {
         writeln!(file, "[[station]]\nca={ca}\n[[station.point]]\nioa=9\nkind='scaled'\nvalue=2\nwalk={{step=1,min=1,max=4,every='20ms'}}").unwrap();
     }
-    let sim = Running::start(&["--points", file.path().to_str().unwrap(), "--bind", "127.0.0.1:0"]);
+    let sim = Running::start(&["--points", file.path().to_str().unwrap(), "--bind", "127.0.0.1:0", "--tz", "+05:30"]);
     let addr = sim.banner["addr"].as_str().unwrap();
     for (ca, utc) in [("2", false), ("65535", true)] {
         let mut args = vec!["client", addr, "--json", "--ca", ca];
         if utc {
-            args.push("--utc");
+            args.extend(["--tz", "+05:30"]);
         }
         args.extend(["watch", "--no-gi", "--for", "350ms"]);
         let out = run(&args, b"");
@@ -430,7 +430,14 @@ fn watch_scopes_points_to_the_requested_station_and_qualifies_time_on_request() 
             assert!(row["time_text"].is_string());
             assert_eq!(row.get("time").is_some(), utc);
             if utc {
-                assert!(row["time"].as_str().unwrap().ends_with('Z'));
+                // The station's +05:30 reading, read in +05:30, is the current UTC instant.
+                let time = row["time"].as_str().unwrap();
+                assert!(time.ends_with('Z'));
+                let field = |r: std::ops::Range<usize>| time[r].parse::<u8>().unwrap();
+                let year = time[..4].parse().unwrap();
+                let at = iec60870::DateTime::new(year, field(5..7), field(8..10), field(11..13), field(14..16), field(17..19), 0);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                assert!(now.abs_diff(at.to_unix_millis().unwrap()) < 60_000, "{time}");
             }
         }
     }

@@ -5,6 +5,26 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## Unreleased
+
+### Added
+
+- `Cp56Time2a::to_unix_millis_strict_in` returns no instant when the SU flag contradicts the calendar: SU clear in summer or set in winter, a local time skipped at the spring change, or SU set in a zone without summer time.
+- `SessionBuilder::listen` starts a session and returns only its events. The application holds nothing that can send a command.
+- `TimeZone` parses and prints `utc`, `cet-cest` and `±HH:MM`. With the new `no_std` feature `serde`, it (de)serializes as that text.
+- `sim --tz ZONE` publishes station time in a zone with SU.
+- `SecurityEvent::Established` names the negotiated `key_exchange` group, for example `X25519MLKEM768`.
+
+### Changed
+
+- The PEM TLS configurations use the process's installed rustls `CryptoProvider`, else `ring`. They keep only that provider's suites listed in `CIPHER_SUITES`, and its key exchange groups in its own order. Installing aws-lc-rs gives post-quantum X25519MLKEM768 first for TLS 1.3, or FIPS with its `fips` feature. A provider without any profile suite fails to build.
+- `CIPHER_SUITES` is now `&[CipherSuite]` (suite identities) instead of ring's `SupportedCipherSuite` values.
+- The CLI's `--utc` is replaced by `--tz ZONE` (`decode`, `pcap`, `serial-monitor`, `client`). JSON `time` is the UTC instant from the strict conversion. `client --tz ZONE clock` and time-tagged commands send station time in ZONE.
+
+### Fixed
+
+- `pin-project-lite` 0.2.18 (yanked) is updated to 0.2.19 in the lockfile.
+
 ## 0.3.0 — 2026-11-30
 
 A reconnecting Tokio controlling station, long-running commands, the live command client and CP56Time2a time zones.

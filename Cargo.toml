@@ -39,7 +39,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std", "cs104"]
-cli = ["std", "cs101", "cs104", "file-transfer", "dep:tempfile", "dep:clap", "dep:serde_json", "dep:serde", "dep:toml"]
+cli = ["std", "cs101", "cs104", "file-transfer", "dep:tempfile", "dep:clap", "dep:serde_json", "serde", "serde/derive", "serde/std", "dep:toml"]
 # The crate is `no_std` + `alloc` everywhere; `alloc` is not optional. `std` adds
 # `std::error::Error`, the system clock, and the blocking socket adapters.
 std = []
@@ -55,14 +55,17 @@ file-store-fs = ["file-transfer", "std", "dep:cap-std", "dep:cap-fs-ext"]
 tokio = ["std", "dep:tokio", "dep:futures-core"]
 # Blocking serial adapter for the 101 link (`cs101::open_serial`) over the `serialport` crate.
 serial = ["std", "cs101", "dep:serialport"]
-# IEC 62351-3 TLS for 104 (`tls` module, `cs104::connect_tls` / `accept_tls`) over rustls with
-# the `ring` provider; no OpenSSL. With `tokio` as well, the async twins. Cargo has no "both
+# `TimeZone` as text in configuration files (`utc`, `cet-cest`, `+05:30`); no_std.
+serde = ["dep:serde"]
+# IEC 62351-3 TLS for 104 (`tls` module, `cs104::connect_tls` / `accept_tls`) over rustls: the
+# process's installed `CryptoProvider` (aws-lc-rs for FIPS or post-quantum key exchange), else
+# `ring`; no OpenSSL. With `tokio` as well, the async twins. Cargo has no "both
 # features" switch, so `tokio-rustls` comes with `tls`; it pulls only Tokio's I/O traits.
 tls = ["std", "cs104", "dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
-serde = { version = "1", optional = true, features = ["derive"] }
+serde = { version = "1", optional = true, default-features = false }
 toml = { version = "1", optional = true, default-features = false, features = ["std", "parse", "serde"] }
 clap = { version = "4.5", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 serde_json = { version = "1", optional = true }
@@ -80,6 +83,8 @@ tokio = { version = "1.38", default-features = false, features = ["rt", "rt-mult
 proptest = "1"
 serde_json = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The post-quantum handshake test installs aws-lc-rs as the process provider.
+rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 
 [lints.rust]
 # The library carries `#![forbid(unsafe_code)]` in `src/lib.rs`, which is the actual
@@ -282,6 +287,11 @@ required-features = ["cs104", "tokio"]
 name = "tls"
 path = "tests/tls.rs"
 required-features = ["cs104", "tls", "tokio"]
+
+[[test]]
+name = "tls_provider"
+path = "tests/tls_provider.rs"
+required-features = ["cs104", "tls"]
 
 [[test]]
 name = "interop_tls"

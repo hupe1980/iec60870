@@ -36,7 +36,7 @@ while let Some(event) = events.next().await {
 }
 ```
 
-The session interrogates on every connect and reconnects with backoff. Any clone of `session` can send reads and commands. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
+The session interrogates on every connect and reconnects with backoff. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
 
 ## Encode and decode a measurement
 
@@ -72,7 +72,8 @@ With the simulator running, open another terminal and run `iec60870 client 127.0
 | `cs101` | Balanced and unbalanced FT 1.2 serial link state machines |
 | `serial` | Blocking serial port adapter for IEC 101 |
 | `tokio` | Tokio clients, servers and the reconnecting `Session` |
-| `tls` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/) |
+| `tls` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/), post-quantum or FIPS with an installed aws-lc-rs provider |
+| `serde` | `TimeZone` as text in configuration files (`no_std`) |
 | `file-transfer` | Station file listings, downloads and an in-memory record store |
 | `file-store-fs` | Directory-backed [file store](https://hupe1980.github.io/iec60870/docs/file-stores/) |
 | `cli` | Decoder, capture reader, simulator and IEC 104 client |

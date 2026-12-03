@@ -24,9 +24,10 @@ pub struct Options {
     /// Certificate DNS name or IP address, when different from the connection target.
     #[arg(long, requires = "tls", value_name = "NAME")]
     tls_server_name: Option<String>,
-    /// Interpret valid CP56 station clock readings as UTC in JSON.
-    #[arg(long)]
-    utc: bool,
+    /// Read CP56 station times in ZONE (utc, cet-cest or ±HH:MM) and add each as a UTC
+    /// instant to the JSON; a time whose SU flag contradicts ZONE gets none.
+    #[arg(long, value_name = "ZONE")]
+    tz: Option<TimeZone>,
     /// Station common address.
     #[arg(long, default_value_t = 1)]
     ca: u16,
@@ -234,7 +235,7 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
             cfg.files.max_length = limit;
         }
         cfg.time_tagged_commands = matches!(options.action, Action::Cmd { time: true, .. });
-        let builder = Client::builder().link(link).config(cfg);
+        let builder = Client::builder().link(link).config(cfg).clock(options.tz.unwrap_or_default().clock(SystemClock));
         #[cfg(feature = "tls")]
         let connected = if let Some(tls) = &tls {
             let (host, _) = addr.rsplit_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing port"))?;
@@ -261,10 +262,10 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
 #[derive(Clone, Copy)]
 enum PointOutput {
     Text,
-    Json { utc: bool },
+    Json { tz: Option<TimeZone> },
 }
 fn write_point(p: &Point, format: PointOutput, out: &mut impl Write) -> io::Result<()> {
-    let PointOutput::Json { utc } = format else {
+    let PointOutput::Json { tz } = format else {
         return writeln!(
             out,
             "{:5} {:8}  {:18} {:16}  {} {}",
@@ -276,7 +277,7 @@ fn write_point(p: &Point, format: PointOutput, out: &mut impl Write) -> io::Resu
             p.time.map(|t| t.to_string()).unwrap_or_default()
         );
     };
-    let mut row = render::point_json(p, utc);
+    let mut row = render::point_json(p, tz);
     if let Some(fields) = row.as_object_mut() {
         fields.extend([
             ("kind".into(), json!("point")),
@@ -325,18 +326,18 @@ pub fn run(o: &Options, json_output: bool, color: bool, out: &mut impl Write) ->
     let mut c = connect(o, profile)?;
     let started = Instant::now();
     if matches!(o.action, Action::Files) {
-        return files::list(&mut c, ca, o.utc, json_output, out);
+        return files::list(&mut c, ca, o.tz, json_output, out);
     }
     if matches!(o.action, Action::Clock) {
         c.clock_sync(ca).map_err(io::Error::other)?;
         if json_output {
             writeln!(out, "{}", json!({"kind":"done","action":"clock","ca":ca.0,"seconds":started.elapsed().as_secs_f64()}))?;
         } else {
-            writeln!(out, "CA {ca} confirmed UTC clock synchronization")?;
+            writeln!(out, "CA {ca} confirmed {} clock synchronization", o.tz.unwrap_or_default())?;
         }
         return Ok(true);
     }
-    let format = if json_output { PointOutput::Json { utc: o.utc } } else { PointOutput::Text };
+    let format = if json_output { PointOutput::Json { tz: o.tz } } else { PointOutput::Text };
     if let Action::Watch { no_gi, limit } = o.action {
         let station_filter = (ca.0 != profile.ca.max()).then_some(ca);
         let mut view = Watch::new(format, color, station_filter);

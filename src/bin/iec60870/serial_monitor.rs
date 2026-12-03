@@ -34,16 +34,17 @@ pub struct Options {
     /// Information object address width in octets.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     ioa: Option<u8>,
-    /// Treat valid full station timestamps as UTC in JSON.
-    #[arg(long)]
-    utc: bool,
+    /// Read CP56 station times in ZONE (utc, cet-cest or ±HH:MM) and add each as a UTC
+    /// instant to the JSON; a time whose SU flag contradicts ZONE gets none.
+    #[arg(long, value_name = "ZONE")]
+    tz: Option<iec60870::TimeZone>,
 }
 pub fn run(o: &Options, json: bool, color: bool, out: &mut impl Write) -> io::Result<bool> {
     let decoder = Decode {
         hex: Vec::new(),
         asdu: false,
         explain: false,
-        utc: o.utc,
+        tz: o.tz,
         link_addr: o.link_addr,
         profile: ProfileArgs { profile: "101".into(), cot: o.cot, ca: o.ca, ioa: o.ioa },
     };
