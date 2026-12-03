@@ -32,11 +32,20 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Check each feature in isolation, including documentation examples
         run: |
-          for feature in "" std cs104 cs101 serial tokio tls file-transfer file-store-fs cli; do
+          for feature in "" std cs104 cs101 serial tokio tls tls-aws-lc-rs tls-ring file-transfer file-store-fs cli; do
             cargo check --locked --no-default-features --features "$feature" --all-targets
             RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features --features "$feature"
             cargo test --locked --no-default-features --features "$feature" --doc
           done
+      - name: Link only the chosen TLS crypto provider
+        run: |
+          absent() { test -z "$(cargo tree --locked -e normal --target all --no-default-features --features "$1" -i "$2" 2>/dev/null)" || { echo "::error::$2 is linked with --features $1"; exit 1; }; }
+          absent tls,tokio ring
+          absent tls,tokio aws-lc-rs
+          absent tls-ring,tokio aws-lc-rs
+          absent tls-aws-lc-rs,tokio ring
+          cargo test --locked --no-default-features --features tls --lib --test tls_provider
+          cargo test --locked --no-default-features --features tls-ring,tokio --test tls
       - name: Run the suite with required dissector evidence
         env:
           IEC60870_REQUIRE_TSHARK: '1'
@@ -55,7 +64,7 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
           manifest="target/package/iec60870-$version/Cargo.toml"
           cargo check --locked --all-features --all-targets --manifest-path "$manifest"
-          cargo test --locked --features cli,tls,serial --test cli --manifest-path "$manifest"
+          cargo test --locked --features cli,tls-aws-lc-rs,serial --test cli --manifest-path "$manifest"
       - name: Simulate 10,000 seeds per scenario
         env:
           SIM_SEEDS: '10000'

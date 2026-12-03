@@ -64,7 +64,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          cargo build --locked --release --features cli,tls,serial --bin iec60870
+          cargo build --locked --release --features cli,tls-aws-lc-rs,serial --bin iec60870
           test "$(target/release/iec60870 --version)" = "iec60870 $VERSION"
           target/release/iec60870 decode 680407000000 | grep -F 'STARTDT act'
           tar -czf "iec60870-$PLATFORM.tar.gz" -C target/release iec60870

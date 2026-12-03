@@ -1,6 +1,8 @@
 //! IEC 62351-3 TLS for 104 over loopback: mutual authentication, every refusal named and
 //! reported before any 104 frame, the handshake bounded by t0 — at link level and station
 //! level, blocking and Tokio. Certificates are generated at test time.
+//! Runs over the compiled-in fallback provider; the installed one is `tls_provider`'s.
+#![cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 #![allow(clippy::too_many_lines, clippy::doc_markdown, clippy::similar_names)]
 
@@ -45,11 +47,12 @@ fn tls_cause(e: &std::io::Error) -> TlsError {
 
 /// A client configuration that trusts our CA but presents no certificate.
 fn anonymous_client(pki: &Pki) -> TlsClientConfig {
+    let provider = Arc::clone(client_cfg(pki).rustls_config().crypto_provider());
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls::pki_types::pem::PemObject::pem_slice_iter(pki.ca.cert.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -79,7 +82,8 @@ fn the_profile_is_tls12_and_tls13_with_aead_suites_only() {
     let ids = |suites: &[rustls::SupportedCipherSuite]| suites.iter().map(rustls::SupportedCipherSuite::suite).collect::<Vec<_>>();
     assert_eq!(ids(&server.rustls_config().crypto_provider().cipher_suites), CIPHER_SUITES);
     assert_eq!(ids(&client_cfg(&pki).rustls_config().crypto_provider().cipher_suites), CIPHER_SUITES);
-    // No provider installed in this process: ring, which is not FIPS-approved.
+    // The fallback is used and never installed; without rustls's `fips` feature it is not FIPS.
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     assert!(!server.rustls_config().fips());
 }
 
@@ -124,7 +128,8 @@ fn mutual_handshake_then_startdt_and_an_asdu_over_tls() {
     match &server_events[..] {
         [SecurityEvent::Established { version, suite, key_exchange, peer_subject, .. }] => {
             assert_eq!(*version, "TLSv1_3");
-            assert_eq!(*key_exchange, "X25519");
+            let expected = if cfg!(feature = "tls-aws-lc-rs") { "X25519MLKEM768" } else { "X25519" };
+            assert_eq!(*key_exchange, expected);
             assert!(suite.starts_with("TLS13_AES_256_GCM"), "{suite}");
             assert!(peer_subject.as_deref().unwrap().contains("CN=master-1"));
         }

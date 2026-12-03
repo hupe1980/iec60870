@@ -5,6 +5,20 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## Unreleased
+
+The application chooses the TLS crypto provider; `tls` links none.
+
+### Added
+
+- Features `tls-aws-lc-rs` (post-quantum X25519MLKEM768 first; FIPS with the application's `rustls/fips`) and `tls-ring` compile in a provider for when the application installs none. Each enables `tls`.
+- `TlsError::NoCryptoProvider`: a PEM configuration built with no installed provider and no provider feature fails before reading any file. The message names both fixes.
+
+### Changed
+
+- **Breaking:** `tls` no longer links ring. The PEM configurations use the process's installed provider, else aws-lc-rs, else ring. The crate never installs a provider. Replace `tls` with `tls-aws-lc-rs` for the previous out-of-the-box behaviour, or keep `tls` and install a provider at startup.
+- The release CLI, `just run` and the `tls_client` example use `tls-aws-lc-rs`.
+
 ## 0.4.0 — 2026-12-03
 
 Checked station time, listen-only sessions, and the application's crypto provider for IEC 62351-3.

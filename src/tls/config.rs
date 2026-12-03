@@ -7,7 +7,7 @@ use std::string::{String, ToString};
 use std::sync::Arc;
 use std::vec::Vec;
 
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -31,9 +31,19 @@ pub const CIPHER_SUITES: &[CipherSuite] = &[
     CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 ];
 
-/// The process's installed provider (`CryptoProvider::install_default`), else `ring`.
+/// The process's installed provider, else the compiled-in fallback (aws-lc-rs before ring).
+/// Never installs one: that is the application's decision.
 fn provider() -> Result<Arc<CryptoProvider>, TlsError> {
-    restrict(CryptoProvider::get_default().map_or_else(ring::default_provider, |p| CryptoProvider::clone(p)))
+    restrict(CryptoProvider::get_default().map(|p| CryptoProvider::clone(p)).or_else(fallback).ok_or(TlsError::NoCryptoProvider)?)
+}
+
+#[allow(unreachable_code)]
+fn fallback() -> Option<CryptoProvider> {
+    #[cfg(feature = "tls-aws-lc-rs")]
+    return Some(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(feature = "tls-ring")]
+    return Some(rustls::crypto::ring::default_provider());
+    None
 }
 
 /// `provider` with only its [`CIPHER_SUITES`], in that order; its key exchange groups, in its
@@ -124,7 +134,7 @@ impl Pem<'_> {
 /// The server's certificate is verified against the trust anchors and against the name (or
 /// IP address) the client dials, and the client presents its own certificate — mutual
 /// authentication is the only mode. TLS 1.3 and 1.2 with the AEAD suites of
-/// [`CIPHER_SUITES`], over the process's crypto provider (see [the module docs](super)).
+/// [`CIPHER_SUITES`], over the selected crypto provider (see [the module docs](super)).
 ///
 /// ```no_run
 /// use iec60870::tls::TlsClientConfig;
@@ -144,16 +154,22 @@ impl TlsClientConfig {
     /// Reads the trust anchors (one or more CA certificates), the client's certificate chain
     /// (end-entity first) and its private key (PKCS#8, PKCS#1 or SEC1) from PEM files. Each input must be a regular file of at most 1 MiB.
     pub fn from_pem_files(ca: impl AsRef<Path>, cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<Self, TlsError> {
-        Self::build(&Pem::file(ca.as_ref(), "trust anchors")?, &Pem::file(cert.as_ref(), "certificate chain")?, &Pem::file(key.as_ref(), "private key")?)
+        // Arguments evaluate in order: a missing provider is reported before any file is read.
+        Self::build(
+            provider()?,
+            &Pem::file(ca.as_ref(), "trust anchors")?,
+            &Pem::file(cert.as_ref(), "certificate chain")?,
+            &Pem::file(key.as_ref(), "private key")?,
+        )
     }
 
     /// Like [`from_pem_files`](Self::from_pem_files), from PEM bytes.
     pub fn from_pem(ca: &[u8], cert: &[u8], key: &[u8]) -> Result<Self, TlsError> {
-        Self::build(&Pem::memory(ca), &Pem::memory(cert), &Pem::memory(key))
+        Self::build(provider()?, &Pem::memory(ca), &Pem::memory(cert), &Pem::memory(key))
     }
 
-    fn build(ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let config = ClientConfig::builder_with_provider(provider()?)
+    fn build(provider: Arc<CryptoProvider>, ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
+        let config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(PROTOCOL_VERSIONS)
             .map_err(|e| TlsError::Config(e.to_string()))?
             .with_root_certificates(ca.roots()?)
@@ -195,7 +211,7 @@ impl fmt::Debug for TlsClientConfig {
 ///
 /// A client without a certificate, or with one that does not chain to the trust anchors, is
 /// refused during the handshake, before any 104 frame. TLS 1.3 and 1.2 with the AEAD suites of
-/// [`CIPHER_SUITES`], over the process's crypto provider (see [the module docs](super)).
+/// [`CIPHER_SUITES`], over the selected crypto provider (see [the module docs](super)).
 ///
 /// ```no_run
 /// use iec60870::tls::TlsServerConfig;
@@ -213,16 +229,21 @@ impl TlsServerConfig {
     /// Reads the trust anchors for client certificates, the server's certificate chain
     /// (end-entity first) and its private key from PEM files. Each input must be a regular file of at most 1 MiB.
     pub fn from_pem_files(ca: impl AsRef<Path>, cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<Self, TlsError> {
-        Self::build(&Pem::file(ca.as_ref(), "trust anchors")?, &Pem::file(cert.as_ref(), "certificate chain")?, &Pem::file(key.as_ref(), "private key")?)
+        // Arguments evaluate in order: a missing provider is reported before any file is read.
+        Self::build(
+            provider()?,
+            &Pem::file(ca.as_ref(), "trust anchors")?,
+            &Pem::file(cert.as_ref(), "certificate chain")?,
+            &Pem::file(key.as_ref(), "private key")?,
+        )
     }
 
     /// Like [`from_pem_files`](Self::from_pem_files), from PEM bytes.
     pub fn from_pem(ca: &[u8], cert: &[u8], key: &[u8]) -> Result<Self, TlsError> {
-        Self::build(&Pem::memory(ca), &Pem::memory(cert), &Pem::memory(key))
+        Self::build(provider()?, &Pem::memory(ca), &Pem::memory(cert), &Pem::memory(key))
     }
 
-    fn build(ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let provider = provider()?;
+    fn build(provider: Arc<CryptoProvider>, ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
         let verifier = WebPkiClientVerifier::builder_with_provider(ca.roots()?, Arc::clone(&provider)).build().map_err(|e| TlsError::Config(e.to_string()))?;
         let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(PROTOCOL_VERSIONS)
@@ -271,17 +292,35 @@ mod tests {
 
     #[test]
     fn restricts_any_provider_to_the_profile_suites() {
-        let mut wide = ring::default_provider();
+        let mut wide = rustls::crypto::aws_lc_rs::default_provider();
         wide.cipher_suites.reverse();
         let restricted = restrict(wide).unwrap();
         assert_eq!(restricted.cipher_suites.iter().map(rustls::SupportedCipherSuite::suite).collect::<Vec<_>>(), CIPHER_SUITES);
-        assert_eq!(restricted.kx_groups.len(), ring::default_provider().kx_groups.len());
+        assert_eq!(restricted.kx_groups.len(), rustls::crypto::aws_lc_rs::default_provider().kx_groups.len());
 
-        let mut partial = ring::default_provider();
+        let mut partial = rustls::crypto::aws_lc_rs::default_provider();
         partial.cipher_suites.retain(|s| s.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
         assert_eq!(restrict(partial).unwrap().cipher_suites.len(), CIPHER_SUITES.len() - 1);
 
-        let none = CryptoProvider { cipher_suites: Vec::new(), ..ring::default_provider() };
+        let none = CryptoProvider { cipher_suites: Vec::new(), ..rustls::crypto::aws_lc_rs::default_provider() };
         assert!(matches!(restrict(none), Err(TlsError::Config(m)) if m.contains("62351-3")));
+    }
+
+    #[test]
+    fn the_fallback_never_installs_a_process_provider() {
+        drop(provider());
+        assert!(CryptoProvider::get_default().is_none());
+    }
+
+    #[cfg(not(any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    #[test]
+    fn without_a_provider_both_configurations_fail_before_reading_pem() {
+        let missing = "/nonexistent/iec60870.pem";
+        assert_eq!(TlsClientConfig::from_pem_files(missing, missing, missing).err(), Some(TlsError::NoCryptoProvider));
+        assert_eq!(TlsServerConfig::from_pem_files(missing, missing, missing).err(), Some(TlsError::NoCryptoProvider));
+        let text = TlsError::NoCryptoProvider.to_string();
+        for fix in ["install_default", "tls-aws-lc-rs", "tls-ring"] {
+            assert!(text.contains(fix), "{text}");
+        }
     }
 }

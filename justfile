@@ -29,7 +29,7 @@ check: fmt-check lint test
 
 # Run the CLI from the checkout, including TLS and serial support.
 cli *args:
-    cargo run --locked --features cli,tls,serial --bin iec60870 -- "$@"
+    cargo run --locked --features cli,tls-aws-lc-rs,serial --bin iec60870 -- "$@"
 
 # Require independent peer and dissector evidence (Docker and tshark).
 interop:

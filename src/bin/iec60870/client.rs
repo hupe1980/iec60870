@@ -18,7 +18,7 @@ use std::{
 pub struct Options {
     /// Host or IP address, optionally followed by a port (default 2404, or 19998 with TLS).
     host: String,
-    /// Use mutual TLS with PEM trust anchors, client certificate chain and private key (requires the tls feature).
+    /// Use mutual TLS with PEM trust anchors, client certificate chain and private key (requires the tls-aws-lc-rs feature).
     #[arg(long, num_args=3, value_names=["CA", "CERT", "KEY"])]
     tls: Option<Vec<std::path::PathBuf>>,
     /// Certificate DNS name or IP address, when different from the connection target.
@@ -195,7 +195,7 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
     let addr = target(&options.host, default_port)?;
     #[cfg(not(feature = "tls"))]
     if secure {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "install with --features cli,tls to use mutual TLS"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "install with --features cli,tls-aws-lc-rs to use mutual TLS"));
     }
     #[cfg(feature = "tls")]
     let tls = match options.tls.as_deref() {

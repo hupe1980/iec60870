@@ -56,6 +56,9 @@ pub enum TlsError {
     },
     /// The configuration was refused (for example a key that does not match the certificate).
     Config(String),
+    /// No crypto provider: the application installed none for the process and neither
+    /// `tls-aws-lc-rs` nor `tls-ring` is enabled.
+    NoCryptoProvider,
     /// The connection failed underneath TLS.
     Io(io::ErrorKind),
 }
@@ -76,6 +79,9 @@ impl fmt::Display for TlsError {
             TlsError::InvalidServerName(name) => write!(f, "invalid TLS server name {name:?}"),
             TlsError::Pem { what, source, reason } => write!(f, "cannot use the {what} from {source}: {reason}"),
             TlsError::Config(why) => write!(f, "invalid TLS configuration: {why}"),
+            TlsError::NoCryptoProvider => f.write_str(
+                "no TLS crypto provider: install one with rustls::crypto::CryptoProvider::install_default, or enable the iec60870 feature tls-aws-lc-rs or tls-ring",
+            ),
             TlsError::Io(kind) => write!(f, "connection failed during the TLS handshake: {kind}"),
         }
     }
@@ -87,7 +93,7 @@ impl From<TlsError> for io::Error {
     fn from(e: TlsError) -> io::Error {
         let kind = match e {
             TlsError::Timeout => io::ErrorKind::TimedOut,
-            TlsError::InvalidServerName(_) | TlsError::Pem { .. } | TlsError::Config(_) => io::ErrorKind::InvalidInput,
+            TlsError::InvalidServerName(_) | TlsError::Pem { .. } | TlsError::Config(_) | TlsError::NoCryptoProvider => io::ErrorKind::InvalidInput,
             TlsError::Io(kind) => kind,
             TlsError::AlertReceived(_) | TlsError::Handshake(_) => io::ErrorKind::ConnectionAborted,
             _ => io::ErrorKind::PermissionDenied,

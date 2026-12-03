@@ -72,7 +72,8 @@ With the simulator running, open another terminal and run `iec60870 client 127.0
 | `cs101` | Balanced and unbalanced FT 1.2 serial link state machines |
 | `serial` | Blocking serial port adapter for IEC 101 |
 | `tokio` | Tokio clients, servers and the reconnecting `Session` |
-| `tls` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/), post-quantum or FIPS with an installed aws-lc-rs provider |
+| `tls-aws-lc-rs` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/), post-quantum key exchange first, FIPS with `rustls/fips` |
+| `tls-ring`, `tls` | The same over ring, or over the provider the application installs (no provider linked) |
 | `serde` | `TimeZone` as text in configuration files (`no_std`) |
 | `file-transfer` | Station file listings, downloads and an in-memory record store |
 | `file-store-fs` | Directory-backed [file store](https://hupe1980.github.io/iec60870/docs/file-stores/) |

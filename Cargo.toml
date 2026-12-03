@@ -57,11 +57,15 @@ tokio = ["std", "dep:tokio", "dep:futures-core"]
 serial = ["std", "cs101", "dep:serialport"]
 # `TimeZone` as text in configuration files (`utc`, `cet-cest`, `+05:30`); no_std.
 serde = ["dep:serde"]
-# IEC 62351-3 TLS for 104 (`tls` module, `cs104::connect_tls` / `accept_tls`) over rustls: the
-# process's installed `CryptoProvider` (aws-lc-rs for FIPS or post-quantum key exchange), else
-# `ring`; no OpenSSL. With `tokio` as well, the async twins. Cargo has no "both
-# features" switch, so `tokio-rustls` comes with `tls`; it pulls only Tokio's I/O traits.
+# IEC 62351-3 TLS for 104 (`tls` module, `cs104::connect_tls` / `accept_tls`) over rustls, no
+# OpenSSL. `tls` links no crypto provider: the configurations use the one the application
+# installs for the process. Cargo has no "both features" switch, so `tokio-rustls` comes with
+# `tls`; it pulls only Tokio's I/O traits.
 tls = ["std", "cs104", "dep:rustls", "dep:tokio-rustls"]
+# A crypto provider used when the application installs none. aws-lc-rs: X25519MLKEM768 first for
+# TLS 1.3, FIPS with the application's `rustls/fips`. It wins when both are enabled.
+tls-aws-lc-rs = ["tls", "rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+tls-ring = ["tls", "rustls/ring"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
@@ -74,8 +78,8 @@ cap-fs-ext = { version = "4", optional = true }
 tokio = { version = "1.38", optional = true, default-features = false, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
 futures-core = { version = "0.3.31", optional = true, default-features = false }
 serialport = { version = "4.10", optional = true, default-features = false }
-rustls = { version = "0.23.31", optional = true, default-features = false, features = ["std", "tls12", "ring"] }
-tokio-rustls = { version = "0.26.2", optional = true, default-features = false, features = ["tls12", "ring"] }
+rustls = { version = "0.23.31", optional = true, default-features = false, features = ["std", "tls12"] }
+tokio-rustls = { version = "0.26.2", optional = true, default-features = false, features = ["tls12"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -301,7 +305,7 @@ required-features = ["cs104", "tls"]
 [[example]]
 name = "tls_client"
 path = "examples/tls_client.rs"
-required-features = ["cs104", "tls"]
+required-features = ["tls-aws-lc-rs"]
 
 # The conformance case list: every case names the tests that cover it or the reason it is
 # uncovered; reads test sources only, so it needs no feature.

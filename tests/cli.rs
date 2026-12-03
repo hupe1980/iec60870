@@ -274,7 +274,7 @@ mod capture;
 #[path = "cli/sim.rs"]
 mod sim;
 
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 mod tls_support;
 
 #[test]
@@ -286,11 +286,11 @@ fn tls_flags_require_a_complete_identity() {
     {
         let result = run(&["client", "127.0.0.1:9", "--tls", "ca", "cert", "key", "gi"], b"");
         assert_eq!(result.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&result.stderr).contains("--features cli,tls"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--features cli,tls-aws-lc-rs"));
     }
 }
 
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 #[test]
 fn mutual_tls_query_checks_station_and_client_identities() {
     use iec60870::{Server, prelude::*, station::RefuseCommands, tls::TlsServerConfig};

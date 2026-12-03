@@ -1,7 +1,7 @@
-//! The application's crypto provider: with aws-lc-rs installed for the process, the PEM
-//! configurations negotiate the post-quantum hybrid X25519MLKEM768 over TLS 1.3, stay
-//! restricted to the IEC 62351-3 suites, and still require a client certificate. Its own test
-//! binary, because the installed provider is process-wide.
+//! The application's crypto provider wins over any compiled-in fallback: an installed
+//! aws-lc-rs limited to secp384r1 is what the handshake uses, the configurations stay
+//! restricted to the IEC 62351-3 suites, and a client without a certificate is still refused.
+//! Its own test binary, because the installed provider is process-wide; it needs only `tls`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 mod tls_support;
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use iec60870::cs104::{self, Config};
 use iec60870::tls::{CIPHER_SUITES, SecurityEvent, TlsClientConfig, TlsServerConfig, rustls};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tls_support::Pki;
 
 fn quick() -> Config {
@@ -20,8 +21,8 @@ fn quick() -> Config {
 }
 
 #[test]
-fn an_installed_provider_brings_post_quantum_key_exchange_and_keeps_the_profile() {
-    rustls::crypto::aws_lc_rs::default_provider().install_default().unwrap();
+fn the_installed_provider_is_used_and_keeps_the_profile() {
+    CryptoProvider { kx_groups: vec![aws_lc_rs::kx_group::SECP384R1], ..aws_lc_rs::default_provider() }.install_default().unwrap();
     let pki = Pki::new();
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
@@ -60,7 +61,7 @@ fn an_installed_provider_brings_post_quantum_key_exchange_and_keeps_the_profile(
     match &events.lock().unwrap()[0] {
         SecurityEvent::Established { version, suite, key_exchange, .. } => {
             assert_eq!(*version, "TLSv1_3");
-            assert_eq!(*key_exchange, "X25519MLKEM768");
+            assert_eq!(*key_exchange, "secp384r1");
             assert!(CIPHER_SUITES.iter().any(|s| s.as_str() == Some(suite)), "{suite}");
         }
         other => panic!("{other:?}"),

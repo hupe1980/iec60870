@@ -1,4 +1,4 @@
-//! IEC 62351-3: TLS for IEC 60870-5-104 (feature `tls`).
+//! IEC 62351-3: TLS for IEC 60870-5-104 (feature `tls`, usually through `tls-aws-lc-rs`).
 //!
 //! TLS is an adapter under the runners: the 104 link and the stations do not change. A
 //! [`TlsClientConfig`] or [`TlsServerConfig`] is built in one call from PEM files — the trust
@@ -30,20 +30,25 @@
 //! # Implementation
 //!
 //! rustls; no OpenSSL. The configurations from PEM use the crypto provider the application
-//! installed for the process, else `ring`:
+//! installed for the process, else the one a feature compiles in, else they fail with
+//! [`TlsError::NoCryptoProvider`]. The crate never installs a provider itself.
+//!
+//! | Features | Provider |
+//! |---|---|
+//! | `tls-aws-lc-rs` (recommended) | aws-lc-rs: X25519MLKEM768 first for TLS 1.3; FIPS with the application's `rustls/fips` |
+//! | `tls-ring` | ring |
+//! | `tls` | none: the application installs one, as below |
 //!
 //! ```ignore
-//! // aws-lc-rs: post-quantum X25519MLKEM768 first for TLS 1.3; with its `fips` feature, FIPS.
 //! rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
 //! ```
 //!
 //! From that provider they take only the suites of [`CIPHER_SUITES`] (TLS 1.3 AES-256-GCM,
 //! AES-128-GCM, CHACHA20-POLY1305; TLS 1.2 ECDHE-ECDSA and ECDHE-RSA with AES-256-GCM and
 //! AES-128-GCM) and fail to build if it has none; key exchange groups, signature verification
-//! and the client-certificate verifier are the provider's own, in its preference order
-//! (`ring`: X25519, P-256, P-384). Versions: TLS 1.3 and 1.2 ([`PROTOCOL_VERSIONS`]). Every
-//! [`SecurityEvent::Established`] names the negotiated key exchange group, and
-//! `rustls_config().fips()` says whether a configuration is FIPS-approved.
+//! and the client-certificate verifier are the provider's own, in its preference order.
+//! Versions: TLS 1.3 and 1.2 ([`PROTOCOL_VERSIONS`]). Every [`SecurityEvent::Established`]
+//! names the negotiated key exchange group, and `rustls_config().fips()` says whether a configuration is FIPS-approved.
 //! [`TlsClientConfig::from_rustls`] and [`TlsServerConfig::from_rustls`] accept a configuration
 //! the application built itself — certificate pinning, revocation lists, a hardware key. The
 //! registered port is [`DEFAULT_TLS_PORT`](crate::cs104::DEFAULT_TLS_PORT) (19998).

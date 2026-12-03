@@ -12,7 +12,7 @@ For Apple Silicon Macs and Linux (x86-64 or ARM64), install the prebuilt CLI wit
 brew install hupe1980/tap/iec60870
 ```
 
-The formula includes TLS and serial monitoring. To build the same CLI from crates.io, run `cargo install --locked iec60870 --features cli,tls,serial`.
+The formula includes TLS and serial monitoring. To build the same CLI from crates.io, run `cargo install --locked iec60870 --features cli,tls-aws-lc-rs,serial`.
 
 ## Decode a frame
 

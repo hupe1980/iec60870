@@ -7,13 +7,13 @@ weight = 6
 Run a complete interrogation against a loopback outstation with fresh certificates.
 
 ```sh
-cargo run --features tls --example tls_client
+cargo run --features tls-aws-lc-rs --example tls_client
 ```
 
 From a checkout, query a station directly with the CLI:
 
 ```sh
-cargo run --locked --features cli,tls -- client rtu.example --tls ca.pem master.pem master.key gi
+cargo run --locked --features cli,tls-aws-lc-rs -- client rtu.example --tls ca.pem master.pem master.key gi
 ```
 
 For an existing outstation in a Rust application, load the trusted CA, the client's certificate chain and its private key. Pass the expected DNS name or IP address from the server certificate separately from the TCP destination.
@@ -32,11 +32,21 @@ On the outstation, load its identity with `TlsServerConfig::from_pem_files` and 
 
 ## Crypto provider: FIPS and post-quantum
 
-The PEM configurations use the crypto provider installed for the process, else `ring`. Install aws-lc-rs once at startup for post-quantum X25519MLKEM768 key exchange over TLS 1.3. With aws-lc-rs's `fips` feature, the same line gives FIPS:
+Choose the provider with a feature:
+
+| Feature | Provider |
+|---|---|
+| `tls-aws-lc-rs` | aws-lc-rs, X25519MLKEM768 first over TLS 1.3 |
+| `tls-ring` | ring |
+| `tls` | none linked; the application installs one |
+
+A provider installed for the process always wins, and the crate never installs one. With `tls` alone and nothing installed, building a configuration fails with `TlsError::NoCryptoProvider`. For one provider in the binary, enable `tls` and install it at startup:
 
 ```rust
 rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
 ```
+
+For FIPS, add `rustls = { version = "0.23", features = ["fips"] }` to the application. `tls-aws-lc-rs` then uses only FIPS-approved algorithms.
 
 Either way, only the IEC 62351-3 suites in `tls::CIPHER_SUITES` are offered. `SecurityEvent::Established` names the negotiated `key_exchange`, and `config.rustls_config().fips()` reports FIPS status.
 

@@ -1,4 +1,5 @@
 //! Mutual TLS negotiation and station procedures with an independent lib60870-C peer.
+#![cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::doc_markdown)]
 #[path = "support/docker.rs"]
 mod docker;
