@@ -24,9 +24,15 @@ pub trait Transport: Read + Write {
     }
 }
 
+/// A socket timeout's result. macOS refuses `setsockopt` with EINVAL once the peer has reset
+/// the connection; that is reported as the reset it is, not as an invalid argument.
+pub(crate) fn socket_timeout(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|e| if e.kind() == ErrorKind::InvalidInput { ErrorKind::ConnectionReset.into() } else { e })
+}
+
 impl Transport for TcpStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_read_timeout(self, timeout)
+        socket_timeout(TcpStream::set_read_timeout(self, timeout))
     }
 
     fn shutdown(&mut self) -> io::Result<()> {
@@ -151,8 +157,8 @@ impl<P: Protocol, T: Transport> BlockingDriver<P, T> {
             }
             let wake = [self.deadline, until].into_iter().flatten().min();
             let timeout = wake.map(|w| w.saturating_duration_since(now).max(Duration::from_millis(1)));
-            self.transport.set_read_timeout(timeout)?;
-            match self.transport.read(&mut self.buf) {
+            let read = self.transport.set_read_timeout(timeout).and_then(|()| self.transport.read(&mut self.buf));
+            match read {
                 Ok(0) => {
                     let now = self.now();
                     self.protocol.handle_disconnect(now);
@@ -203,5 +209,17 @@ impl<P: Protocol, T: Transport> BlockingDriver<P, T> {
             }
         }
         self.finished = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_socket_timeout_is_a_reset() {
+        assert_eq!(socket_timeout(Err(ErrorKind::InvalidInput.into())).map_err(|e| e.kind()), Err(ErrorKind::ConnectionReset));
+        assert_eq!(socket_timeout(Err(ErrorKind::BrokenPipe.into())).map_err(|e| e.kind()), Err(ErrorKind::BrokenPipe));
+        assert!(socket_timeout(Ok(())).is_ok());
     }
 }

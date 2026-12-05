@@ -36,7 +36,7 @@ while let Some(event) = events.next().await {
 }
 ```
 
-The session interrogates on every connect and reconnects with backoff. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
+The session interrogates on every connect and reconnects with jittered backoff, so masters behind a restarted gateway do not reconnect in lock-step. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
 
 ## Encode and decode a measurement
 

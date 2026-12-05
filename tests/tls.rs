@@ -405,7 +405,7 @@ async fn a_session_over_tls_starts_and_an_untrusted_outstation_never_does() {
     let addr = server.local_addr();
     let handle = server.handle();
     tokio::spawn(server.run(|_: &CommandRequest| Decision::Accept));
-    let quick = Backoff { initial: Duration::from_millis(20), max: Duration::from_millis(40) };
+    let quick = Backoff::new(Duration::from_millis(20), Duration::from_millis(40)).with_jitter(0.0);
 
     let (session, mut events) = Client::builder().tls("localhost", client_cfg(&pki)).session(addr).interrogate(CA).backoff(quick).spawn();
     let mut points = 0;

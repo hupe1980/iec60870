@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 const CA: CommonAddress = CommonAddress(1);
-const QUICK: Backoff = Backoff { initial: Duration::from_millis(20), max: Duration::from_millis(80) };
+const QUICK: Backoff = Backoff::new(Duration::from_millis(20), Duration::from_millis(80)).with_jitter(0.0);
 
 fn database() -> Database {
     let mut db = Database::new();
@@ -73,7 +73,7 @@ async fn interrogates_on_start_and_again_after_an_outstation_restart() {
 
     handle.shutdown();
     let down = until(&mut events, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
-    assert!(matches!(down.last(), Some(SessionEvent::Disconnected { retry_in, .. }) if *retry_in == QUICK.initial));
+    assert!(matches!(down.last(), Some(SessionEvent::Disconnected { retry_in, .. }) if *retry_in == QUICK.initial()));
 
     let (_, handle) = outstation(&addr.to_string()).await;
     let again = until(&mut events, complete).await;
@@ -276,4 +276,49 @@ async fn a_listen_only_session_dropped_before_connecting_stops_trying() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(handle.connections(), 0);
     handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_sessions_that_fail_together_reconnect_apart() {
+    let addr = free_port().await;
+    let mut streams: Vec<_> = (0..100).map(|_| Session::builder(addr).listen()).collect();
+    let mut waits = Vec::new();
+    for events in &mut streams {
+        let first = until(events, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
+        if let Some(SessionEvent::Disconnected { retry_in, .. }) = first.last() {
+            assert!((Duration::from_millis(500)..=Duration::from_secs(1)).contains(retry_in), "{retry_in:?}");
+            waits.push(*retry_in);
+        }
+    }
+    waits.sort();
+    waits.dedup();
+    assert!(waits.len() >= 50, "only {} distinct first waits", waits.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reported_wait_is_the_wait() {
+    let addr = free_port().await;
+    let backoff = Backoff::new(Duration::from_millis(200), Duration::from_millis(400));
+    let (_session, mut events) = Session::builder(addr).backoff(backoff).spawn();
+    let mut gone = Vec::new();
+    while gone.len() < 3 {
+        if let SessionEvent::Disconnected { retry_in, .. } = next(&mut events).await {
+            gone.push((tokio::time::Instant::now(), retry_in));
+        }
+    }
+    for pair in gone.windows(2) {
+        let ((at, wait), (next_at, _)) = (pair[0], pair[1]);
+        let elapsed = next_at - at;
+        // Timestamps are taken on receipt, so allow a little skew either way.
+        assert!(elapsed + Duration::from_millis(20) >= wait && elapsed < wait + Duration::from_millis(150), "waited {elapsed:?}, reported {wait:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_a_wait_ends_at_once() {
+    let addr = free_port().await;
+    let (session, mut events) = Session::builder(addr).backoff(Backoff::new(Duration::from_secs(30), Duration::from_secs(30))).spawn();
+    until(&mut events, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
+    session.shutdown();
+    assert!(timeout(Duration::from_secs(1), events.next()).await.unwrap().is_none());
 }

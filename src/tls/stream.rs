@@ -12,7 +12,7 @@ use rustls::{ClientConnection, Connection, ServerConnection};
 use super::config::{EventHook, TlsClientConfig, TlsServerConfig, emit};
 use super::error::{SecurityEvent, TlsError};
 use super::subject::subject;
-use crate::driver::Transport;
+use crate::driver::{Transport, socket_timeout};
 
 /// A TLS connection over a [`TcpStream`], after a completed and verified handshake.
 ///
@@ -68,14 +68,14 @@ impl HandshakeIo<'_> {
 
 impl Read for HandshakeIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        socket_timeout(self.socket.set_read_timeout(Some(self.remaining()?)))?;
         self.socket.read(buf)
     }
 }
 
 impl Write for HandshakeIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        socket_timeout(self.socket.set_write_timeout(Some(self.remaining()?)))?;
         self.socket.write(buf)
     }
 
@@ -91,9 +91,11 @@ fn handshake(conn: &mut Connection, sock: &mut TcpStream, timeout: Duration) -> 
         conn.complete_io(&mut io)?;
     }
     io.remaining()?;
-    sock.set_read_timeout(None)?;
-    sock.set_write_timeout(None)?;
-    Ok(())
+    match socket_timeout(sock.set_read_timeout(None)).and_then(|()| socket_timeout(sock.set_write_timeout(None))) {
+        // The peer finished and already closed: the handshake stands; the first read reports it.
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(()),
+        other => other,
+    }
 }
 
 fn finish(
@@ -268,7 +270,7 @@ impl Write for TlsStream {
 
 impl Transport for TlsStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.sock.set_read_timeout(timeout)
+        socket_timeout(self.sock.set_read_timeout(timeout))
     }
 
     /// Sends `close_notify`, then shuts the socket down.

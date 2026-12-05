@@ -40,7 +40,7 @@ Enable `cs101` for the FT 1.2 link, `serial` for a serial port, and `tokio` for 
 
 ## Stay connected with Tokio
 
-A `Session` connects, starts data transfer and interrogates on every (re)connect. After a loss it reconnects with exponential backoff (1 s doubling to 60 s by default). Link state and points arrive in order on one stream.
+A `Session` connects, starts data transfer and interrogates on every (re)connect. After a loss it reconnects with exponential backoff: 1 s doubling to 60 s, each wait shortened by a random part of up to half, so masters that lost the same outstation spread out. Link state and points arrive in order on one stream.
 
 ```rust
 use iec60870::{prelude::*, Session, SessionEvent};
@@ -51,11 +51,13 @@ let (session, mut events) = Session::builder("10.0.0.5:2404")
     .interrogation_period(Duration::from_secs(900))
     .spawn();
 while let Some(event) = events.next().await {
-    println!("{event}"); // connected to …, points, disconnected: … retrying in 1s
+    println!("{event}"); // connected to …, points, disconnected: … retrying in 734ms
 }
 ```
 
 `SessionEvents` also implements `futures_core::Stream`. Clones of `session` send `read`, `interrogate`, `clock_sync`, `command` and `select_and_execute` from any task, and each resolves with its outcome. A request fails at once while the session is disconnected, and fails with the disconnect if the connection drops mid-request. Requests are never sent again on a later connection. The event queue is bounded (`event_capacity`, default 1024): a consumer that stops reading pauses reading from the outstation instead of growing memory. `cargo run --features tokio --example session` runs a complete monitor.
+
+`.backoff(Backoff::new(initial, max))` changes the delays; `.with_jitter(0.0)` makes them exact, `1.0` gives full jitter. `Disconnected { retry_in }` reports the wait actually used.
 
 A monitoring master that must never send calls `.listen()` instead of `.spawn()`: it gets only the events, and dropping them ends the session.
 

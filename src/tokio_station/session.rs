@@ -2,6 +2,7 @@
 
 use alloc::string::{String, ToString};
 use core::fmt;
+use core::hash::BuildHasher;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::net::SocketAddr;
@@ -20,38 +21,87 @@ use crate::types::{Cause, CommonAddress, Cot, CounterInterrogation, Interrogatio
 
 type Driver = TokioDriver<ControllingStation<crate::cs104::Cs104Link>, BoxedAsyncStream>;
 
-/// How long a [`Session`] waits before reconnecting: `initial` after the first loss, doubling
-/// per failed attempt up to `max`, and back to `initial` once data transfer has started again.
+/// How long a [`Session`] waits before reconnecting.
+///
+/// The nominal delay is `initial` after the first loss, doubles per failed attempt up to
+/// `max`, and returns to `initial` once data transfer has started again. Each wait is the
+/// nominal delay shortened by a random part of up to `jitter` of it (at least 1 ms), so
+/// masters that lost the same outstation do not reconnect in lock-step. A jitter of 0 waits
+/// exactly the nominal delay, 0.5 is "equal jitter", 1 is "full jitter".
 ///
 /// ```
 /// use std::time::Duration;
 /// use iec60870::Backoff;
 ///
-/// let b = Backoff { initial: Duration::from_millis(500), ..Backoff::default() };
-/// assert_eq!(b.max, Duration::from_secs(60));
+/// const QUICK: Backoff = Backoff::new(Duration::from_millis(20), Duration::from_millis(80)).with_jitter(0.0);
+/// assert_eq!(Backoff::default().jitter(), 0.5);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Backoff {
-    /// The first delay (at least 1 ms).
-    pub initial: Duration,
-    /// The longest delay.
-    pub max: Duration,
+    initial: Duration,
+    max: Duration,
+    jitter: f64,
 }
 
 impl Default for Backoff {
-    /// 1 s, doubling to 60 s.
+    /// 1 s doubling to 60 s, jitter 0.5.
     fn default() -> Self {
-        Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(60) }
+        Backoff::new(Duration::from_secs(1), Duration::from_secs(60))
     }
 }
 
 impl Backoff {
-    fn first(self) -> Duration {
-        self.initial.max(Duration::from_millis(1))
+    const FLOOR: Duration = Duration::from_millis(1);
+
+    /// `initial` doubling to `max`, jitter 0.5. `initial` is at least 1 ms, `max` at least
+    /// `initial`.
+    #[must_use]
+    pub const fn new(initial: Duration, max: Duration) -> Self {
+        let initial = if initial.as_nanos() < Self::FLOOR.as_nanos() { Self::FLOOR } else { initial };
+        let max = if max.as_nanos() < initial.as_nanos() { initial } else { max };
+        Backoff { initial, max, jitter: 0.5 }
     }
 
+    /// The part of each wait that is random, from 0 (none) to 1; NaN counts as 0.
+    #[must_use]
+    pub const fn with_jitter(mut self, jitter: f64) -> Self {
+        self.jitter = if jitter.is_nan() { 0.0 } else { jitter.clamp(0.0, 1.0) };
+        self
+    }
+
+    /// The first delay.
+    #[must_use]
+    pub const fn initial(&self) -> Duration {
+        self.initial
+    }
+
+    /// The longest delay.
+    #[must_use]
+    pub const fn max(&self) -> Duration {
+        self.max
+    }
+
+    /// The random part of each wait, 0 to 1.
+    #[must_use]
+    pub const fn jitter(&self) -> f64 {
+        self.jitter
+    }
+
+    /// The nominal delay after `delay`.
     fn after(self, delay: Duration) -> Duration {
-        delay.saturating_mul(2).min(self.max.max(self.first()))
+        delay.saturating_mul(2).min(self.max)
+    }
+
+    /// The wait for nominal `delay` and a uniformly random `random`.
+    fn wait(self, delay: Duration, random: u64) -> Duration {
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cut = {
+            let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+            let fraction = (random >> 11) as f64 / (1_u64 << 53) as f64; // [0, 1)
+            (nanos as f64 * self.jitter * fraction) as u64 // `as` saturates
+        };
+        let cut = cut - cut % 1_000_000; // whole milliseconds: a wait prints as `734ms`
+        delay.saturating_sub(Duration::from_nanos(cut)).max(Self::FLOOR)
     }
 }
 
@@ -145,7 +195,7 @@ impl SessionBuilder {
         self
     }
 
-    /// The reconnect delays (default 1 s doubling to 60 s).
+    /// The reconnect delays (default 1 s doubling to 60 s, jitter 0.5).
     #[must_use]
     pub fn backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = backoff;
@@ -353,18 +403,21 @@ struct Task {
 
 impl Task {
     async fn run(mut self) {
-        let mut delay = self.cfg.backoff.first();
-        loop {
+        let backoff = self.cfg.backoff;
+        let random = std::hash::RandomState::new(); // per-session keys: sessions draw apart
+        let mut delay = backoff.initial();
+        for attempt in 0_u64.. {
             match self.attempt().await {
                 End::Stop => return,
                 End::Lost { reason, started } => {
                     if started {
-                        delay = self.cfg.backoff.first();
+                        delay = backoff.initial();
                     }
-                    if !self.emit(SessionEvent::Disconnected { reason, retry_in: delay }).await || !self.idle(delay).await {
+                    let wait = backoff.wait(delay, random.hash_one(attempt));
+                    if !self.emit(SessionEvent::Disconnected { reason, retry_in: wait }).await || !self.idle(wait).await {
                         return;
                     }
-                    delay = self.cfg.backoff.after(delay);
+                    delay = backoff.after(delay);
                 }
             }
         }
@@ -607,5 +660,60 @@ async fn next_tick(tick: &mut Option<Interval>) {
             t.tick().await;
         }
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn backoff_without_jitter_is_the_doubling_sequence() {
+        let b = Backoff::new(MS * 20, MS * 80).with_jitter(0.0);
+        let mut delay = b.initial();
+        let mut waits = Vec::new();
+        for random in [0, 1 << 40, u64::MAX, 7, 99] {
+            waits.push(b.wait(delay, random).as_millis());
+            delay = b.after(delay);
+        }
+        assert_eq!(waits, [20, 40, 80, 80, 80]);
+    }
+
+    #[test]
+    fn backoff_jitter_shortens_by_at_most_its_ratio() {
+        let b = Backoff::default();
+        let second = Duration::from_secs(1);
+        assert_eq!(b.wait(second, 0), second);
+        let shortest = b.wait(second, u64::MAX);
+        assert!(shortest > second / 2 && shortest < second, "{shortest:?}");
+        assert_eq!(b.wait(second, 1 << 63), second / 2 + second / 4, "u = 0.5 cuts 0.5·0.5");
+        assert_eq!(b.wait(b.max(), u64::MAX).max(b.max()), b.max(), "never above max");
+        assert_eq!(b.wait(second, 12_345_678_901_234_567_890).subsec_nanos() % 1_000_000, 0, "whole milliseconds");
+    }
+
+    #[test]
+    fn backoff_waits_at_least_one_millisecond() {
+        let b = Backoff::new(Duration::ZERO, MS).with_jitter(1.0);
+        assert_eq!(b.initial(), MS);
+        assert_eq!(b.wait(b.initial(), 0), MS);
+        assert_eq!(b.wait(b.initial(), u64::MAX), MS);
+        assert_eq!(Backoff::default().with_jitter(1.0).wait(Duration::from_secs(1), u64::MAX), MS);
+    }
+
+    #[test]
+    fn backoff_normalises_any_input_without_panicking() {
+        for (jitter, expected) in [(f64::NAN, 0.0), (-1.0, 0.0), (f64::NEG_INFINITY, 0.0), (2.0, 1.0), (f64::INFINITY, 1.0), (0.25, 0.25)] {
+            assert_eq!(Backoff::default().with_jitter(jitter).jitter(), expected, "{jitter}");
+        }
+        assert_eq!(Backoff::new(MS * 50, MS * 10).max(), MS * 50, "max is at least initial");
+        let b = Backoff::new(Duration::MAX, Duration::MAX).with_jitter(1.0);
+        let mut delay = b.initial();
+        for random in [0, u64::MAX, 1 << 63] {
+            assert!(b.wait(delay, random) >= MS);
+            delay = b.after(delay);
+        }
+        assert_eq!(delay, Duration::MAX);
     }
 }

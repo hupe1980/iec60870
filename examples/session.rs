@@ -1,5 +1,5 @@
 //! A monitor that stays connected: interrogation on every (re)connect and every 15 minutes,
-//! reconnects with backoff, every event printed.
+//! reconnects with jittered backoff, every event printed.
 //!
 //! ```text
 //! cargo run --features tokio --example session -- 10.0.0.5:2404   # a real outstation, until stopped
