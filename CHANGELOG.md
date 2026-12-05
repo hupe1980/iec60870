@@ -5,6 +5,19 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## 0.6.0 — 2026-12-05
+
+Reconnects that spread out after a shared outage.
+
+### Changed
+
+- `Session` jitters its reconnect waits: each is the nominal delay shortened by a random part of up to `Backoff::jitter` (default 0.5), at least 1 ms, never above `max`. `SessionEvent::Disconnected::retry_in` is the wait actually used.
+- **Breaking:** `Backoff` fields are private. Build it with `const fn Backoff::new(initial, max)` and `.with_jitter(ratio)`, which normalise their inputs; read it with `initial()`, `max()` and `jitter()`. `with_jitter(0.0)` restores the exact doubling sequence.
+
+### Fixed
+
+- On macOS, a peer that resets the connection is reported as a reset, not as `InvalidInput`: the blocking driver now hands it to the link as a disconnect, and a TLS handshake the peer completed before closing is no longer refused.
+
 ## 0.5.0 — 2026-12-03
 
 The application chooses the TLS crypto provider; `tls` links none.

@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "iec60870"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "iec60870-fuzz"
