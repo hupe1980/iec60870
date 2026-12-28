@@ -61,8 +61,10 @@ fn exercise_blocking_client(addr: std::net::SocketAddr) {
     }
     client.clock_sync(CA).unwrap();
     client.test_command(CA).unwrap();
-    client.reset_process(CA, ResetProcess::GENERAL).unwrap();
-    client.parameter(CA, Ioa(200), ParameterFloat { value: 0.5, qualifier: ParameterQualifier::THRESHOLD }).unwrap();
+    // A closure decides commands only; the rest is refused.
+    assert!(matches!(client.reset_process(CA, ResetProcess::GENERAL), Err(Error::Negative { .. })));
+    let threshold = ParameterFloat { value: 0.5, qualifier: ParameterQualifier::THRESHOLD };
+    assert!(matches!(client.parameter(CA, Ioa(200), threshold), Err(Error::Negative { .. })));
     assert_eq!(client.read(CA, Ioa(200)).unwrap().value, Value::from(21.5f32));
     let counters: Vec<_> = client.counter_interrogate(CA, CounterInterrogation::GENERAL).unwrap().map(Result::unwrap).collect();
     assert!(matches!(&counters[0], Event::Point(p) if p.value == Value::from(BinaryCounterReading::new(42))));
@@ -101,7 +103,7 @@ fn blocking_client_against_blocking_server() {
 fn events_survive_a_reconnection_through_the_adapters() {
     let server = Server::bind("127.0.0.1:0", database()).unwrap();
     let addr = server.local_addr().unwrap();
-    let handle = server.spawn(iec60870::station::RefuseCommands).unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
     for i in 0..5i16 {
         handle.update(CA, Ioa(100), i % 2 == 0).unwrap();
     }
@@ -195,7 +197,7 @@ async fn exercise_async_client(addr: std::net::SocketAddr) {
 fn a_redundancy_group_by_address_switches_over() {
     let server = Server::builder().group(["127.0.0.1".parse().unwrap()]).bind("127.0.0.1:0", database()).unwrap();
     let addr = server.local_addr().unwrap();
-    let handle = server.spawn(iec60870::station::RefuseCommands).unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
     let mut a = Client::connect(addr).unwrap();
     let mut b = Client::connect(addr).unwrap();
     a.start().unwrap();

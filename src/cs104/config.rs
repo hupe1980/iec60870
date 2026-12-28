@@ -3,23 +3,7 @@
 use core::fmt;
 use core::time::Duration;
 
-/// Which end of the connection a link is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// The controlling station (master, TCP client): starts and stops data transfer.
-    Controlling,
-    /// The controlled station (outstation, TCP server): answers STARTDT and STOPDT.
-    Controlled,
-}
-
-impl fmt::Display for Role {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Role::Controlling => "controlling",
-            Role::Controlled => "controlled",
-        })
-    }
-}
+pub use crate::role::Role;
 
 /// The window sizes and timers of a 104 connection.
 ///

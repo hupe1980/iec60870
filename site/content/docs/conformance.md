@@ -1,14 +1,15 @@
 +++
-title = "Conformance coverage"
-description = "Look up the evidence for an IEC 101 or 104 procedure and see which checks are still open."
-weight = 3
+title = "IEC 60870-5-101 and -104 conformance evidence"
+description = "Which test, independent peer and dissector checks back each IEC 101 and 104 procedure."
+weight = 5
 [extra]
+nav_title = "Conformance"
 conformance_report = true
 +++
 
 ## Read the evidence
 
-Search by case ID, role, procedure or test name. The Role column identifies which side of the protocol the procedure describes. Use the evidence columns to see which implementations were exercised. The Wireshark column identifies checks of the encoded fields. The lib60870-C column identifies exchanges with an independent peer. The Gap column records missing evidence, including procedures that still need a physical outstation.
+Search by case ID, role, procedure or test name. The Role column identifies which side of the protocol the procedure describes. Use the evidence columns to see which implementations were exercised. The Wireshark column identifies checks of the encoded fields. The lib60870-C column identifies exchanges with an independent peer. The Gap column names what a case does not cover.
 
 The case IDs belong to this project. They are not IEC test-suite case numbers, and the stack is not laboratory-certified.
 
@@ -27,10 +28,6 @@ IEC60870_REQUIRE_INTEROP=1 IEC60870_REQUIRE_TSHARK=1 cargo test --locked --all-f
 ```
 
 For field-by-field checks of packed status, protection events, parameter activation and file transfer, run `scripts/test-field-oracle.sh`. The first run builds the pinned Wireshark source with Docker. Subsequent runs reuse Docker's build cache. The check fails if any typed IEC 104 ASDU except the read command falls back to raw bytes. The read command carries only an information object address.
-
-## Review the packaged Rust API
-
-Install the reviewer with `cargo install --locked cargo-semver-checks --version 0.51.0`, then run `scripts/review-release-api.sh 0.2.0` from a checkout. The script compares the library against the published release with no optional features, with default features and with all features. It prints the archive path and SHA-256 digest that identify the reviewed build. Pass `--allow-dirty` to review local edits. Before 1.0, a minor release may break the API; the changelog lists every break.
 
 ## Procedure coverage
 

@@ -44,7 +44,8 @@
 //! | `cs104` (default) | IEC 104 link |
 //! | `cs101` | FT 1.2 link |
 //! | `serial` | Blocking serial port for IEC 101 |
-//! | `tls` | IEC 104 over mutually authenticated TLS |
+//! | `tls-aws-lc-rs`, `tls-ring` | IEC 104 over mutual TLS, with a crypto provider |
+//! | `tls` | The same over the provider the application installs |
 //! | `tokio` | Tokio clients and servers, and the reconnecting `Session` |
 //! | `file-transfer` | Station file transfers and in-memory record storage |
 //! | `file-store-fs` | Directory-backed record storage |
@@ -67,6 +68,8 @@ pub mod cs101;
 pub mod cs104;
 pub mod driver;
 pub mod prelude;
+#[cfg(any(feature = "cs101", feature = "cs104"))]
+mod role;
 #[cfg(all(feature = "std", feature = "cs104"))]
 mod server;
 pub mod station;

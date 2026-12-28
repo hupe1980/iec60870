@@ -9,23 +9,23 @@ pub use session::{Backoff, Session, SessionBuilder, SessionEvent, SessionEvents}
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::vec::Vec;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::{Notify, mpsc};
-use tokio::task::AbortHandle;
+use tokio::task::JoinSet;
 
 use crate::client::{ClientBuilder, disconnected, is_reply};
-use crate::cs104::{self, Cs104Link, Role};
+use crate::cs104::{self, Cs104Link};
 use crate::driver::TokioDriver;
-use crate::server::{ConnWriter, ServerBuilder, Shared, State};
+use crate::server::{ACCEPT_PAUSE, Admission, Certificate, ConnWriter, ServerBuilder, Shared};
 use crate::station::{
-    Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, GroupId, Parameter, Point, Progress, RequestId, ServerEvent, UpdateError, Value,
+    Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, Parameter, Point, Progress, RequestId, ServerEvent, UpdateError, Value,
 };
 use crate::time::Cp56Time2a;
 use crate::transport::BoxedAsyncStream;
@@ -84,13 +84,11 @@ impl ClientBuilder {
 
     /// TCP (and TLS) within t0 each; the transport of a fresh connection.
     pub(crate) async fn open(&self, addr: impl ToSocketAddrs) -> Result<(BoxedAsyncStream, SocketAddr), Error> {
-        let t0 = self.link.t0;
-        let stream = tokio::time::timeout(t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        stream.set_nodelay(true)?;
+        let stream = cs104::dial_async(addr, &self.link).await?;
         let peer = stream.peer_addr()?;
         #[cfg(feature = "tls")]
         if let Some((name, tls)) = &self.tls {
-            return Ok((Box::new(tls.connect_async(stream, name, t0).await?), peer));
+            return Ok((Box::new(tls.connect_async(stream, name, self.link.t0).await?), peer));
         }
         Ok((Box::new(stream), peer))
     }
@@ -368,9 +366,10 @@ impl AsyncCommandSteps<'_> {
     }
 }
 
+/// The writing half of a connection's task; an empty buffer ends it.
 struct TaskWriter {
     tx: mpsc::UnboundedSender<Vec<u8>>,
-    reader: Arc<std::sync::Mutex<Option<AbortHandle>>>,
+    abort: Arc<Notify>,
 }
 
 impl ConnWriter for TaskWriter {
@@ -379,11 +378,11 @@ impl ConnWriter for TaskWriter {
     }
 
     fn close(&self) {
-        // An empty buffer tells the writer task to shut the stream down.
         let _ = self.tx.send(Vec::new());
-        if let Some(reader) = self.reader.lock().ok().and_then(|mut r| r.take()) {
-            reader.abort();
-        }
+    }
+
+    fn abort(&self) {
+        self.abort.notify_one();
     }
 }
 
@@ -406,8 +405,6 @@ pub struct AsyncServer {
     shared: Arc<Shared>,
     notify: Arc<Notify>,
     stop: Arc<Notify>,
-    link: cs104::Config,
-    groups: Vec<(GroupId, Vec<IpAddr>)>,
     #[cfg(feature = "tls")]
     tls: Option<crate::tls::TlsServerConfig>,
 }
@@ -425,18 +422,14 @@ impl ServerBuilder {
         let local = listener.local_addr()?;
         #[cfg(feature = "tls")]
         let tls = self.tls.clone();
-        let (link, station, groups) = self.into_station(database);
-        link.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let notify = Arc::new(Notify::new());
         let wake = Arc::clone(&notify);
-        let shared = Arc::new(Shared::new(station, local, Box::new(move || wake.notify_waiters())));
+        let shared = self.into_shared(database, local, Box::new(move || wake.notify_waiters()))?;
         Ok(AsyncServer {
             listener,
             shared,
             notify,
             stop: Arc::new(Notify::new()),
-            link,
-            groups,
             #[cfg(feature = "tls")]
             tls,
         })
@@ -461,71 +454,102 @@ impl AsyncServer {
     }
 
     /// Serves until [`AsyncServerHandle::shutdown`], answering commands with `handler`.
+    /// Dropping the future closes every connection too.
     pub async fn run(self, handler: impl CommandHandler + Send + 'static) -> io::Result<()> {
         self.shared.lock().handler = Box::new(handler);
-        let timer = tokio::spawn(timer_task(Arc::clone(&self.shared), Arc::clone(&self.notify)));
+        let stop = StopOnDrop(Arc::clone(&self.shared));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(timer_task(Arc::clone(&self.shared), Arc::clone(&self.notify)));
         while !self.shared.shutdown.load(Ordering::SeqCst) {
-            let accepted = tokio::select! {
-                accepted = self.listener.accept() => accepted,
-                () = self.stop.notified() => continue,
-            };
-            let Ok((stream, peer)) = accepted else { continue };
-            #[cfg(feature = "tls")]
-            if let Some(tls) = &self.tls {
-                // The handshake runs in the connection's own task; a refusal is a security event.
-                self.serve_tls(stream, peer, tls);
-                continue;
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        let Some(admission) = self.shared.admit(peer) else { continue };
+                        let shared = Arc::clone(&self.shared);
+                        #[cfg(feature = "tls")]
+                        if let Some(tls) = self.tls.clone() {
+                            tasks.spawn(async move {
+                                let _ = stream.set_nodelay(true);
+                                // A refused handshake was reported to the callback and closed; nothing is attached.
+                                let Ok(stream) = tls.accept_async(stream, shared.link.t0).await else { return };
+                                let certificate = Certificate(stream.get_ref().1.peer_certificates().and_then(<[_]>::first).cloned());
+                                serve(shared, admission, peer, certificate, stream).await;
+                            });
+                            continue;
+                        }
+                        tasks.spawn(async move {
+                            let _ = stream.set_nodelay(true);
+                            serve(shared, admission, peer, Certificate::default(), stream).await;
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+                },
+                Some(_) = tasks.join_next() => {}
+                () = self.stop.notified() => {}
             }
-            let _ = self.serve(stream, peer);
         }
-        timer.abort();
+        drop(stop); // closes every connection through the station
+        // The last frames and the ends of the streams; a peer that does not read them is cut off.
+        let _ = tokio::time::timeout(LAST_WRITES, async { while tasks.join_next().await.is_some() {} }).await;
         Ok(())
     }
+}
 
-    fn serve(&self, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
-        stream.set_nodelay(true)?;
-        let group = self.groups.iter().find(|(_, peers)| peers.contains(&peer.ip())).map_or(GroupId(0), |(g, _)| *g);
-        let link = Cs104Link::new(Role::Controlled, self.link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let (mut read, mut write) = stream.into_split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let id = self.shared.with(|state, now| {
-            let id = state.station.attach(link, group);
-            state.station.handle_timeout(now);
-            id
-        });
-        tokio::spawn(async move {
-            while let Some(bytes) = rx.recv().await {
-                if bytes.is_empty() || write.write_all(&bytes).await.is_err() {
-                    break;
-                }
-            }
-            let _ = write.shutdown().await;
-        });
-        let abort = Arc::new(std::sync::Mutex::new(None));
-        self.shared.writers().insert(id, (peer, Box::new(TaskWriter { tx, reader: Arc::clone(&abort) })));
-        let shared = Arc::clone(&self.shared);
-        let reader = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            loop {
-                match read.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => shared.with(|state, now| {
-                        let State { station, handler, .. } = state;
-                        station.handle_input(id, buf.get(..n).unwrap_or_default(), now, &mut **handler);
-                    }),
-                }
-            }
-            shared.with(|state, now| state.station.handle_disconnect(id, now));
-        });
-        if let Ok(mut slot) = abort.lock() {
-            *slot = Some(reader.abort_handle());
+/// How long [`AsyncServer::run`] waits for its connections' last frames.
+const LAST_WRITES: Duration = Duration::from_secs(1);
+
+struct StopOnDrop(Arc<Shared>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Runs one connection until it ends.
+async fn serve(shared: Arc<Shared>, admission: Admission, peer: SocketAddr, certificate: Certificate, stream: impl AsyncRead + AsyncWrite + Unpin) {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let abort = Arc::new(Notify::new());
+    let writer = TaskWriter { tx, abort: Arc::clone(&abort) };
+    // A peer that takes no octets for t1 is as dead as one that acknowledges none.
+    let t1 = shared.link.t1;
+    let Some(connection) = shared.attach(admission, peer, certificate, writer) else { return };
+    let queued = connection.queued();
+    let reading = async {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = read.read(&mut buf).await {
+            connection.receive(buf.get(..n).unwrap_or_default());
         }
-        Ok(())
+    };
+    let writing = async {
+        while let Some(bytes) = rx.recv().await.filter(|b| !b.is_empty()) {
+            let written = tokio::time::timeout(t1, async {
+                write.write_all(&bytes).await?;
+                write.flush().await
+            });
+            if !matches!(written.await, Ok(Ok(()))) {
+                break;
+            }
+            queued.fetch_sub(bytes.len(), Ordering::Relaxed);
+        }
+    };
+    let aborted = tokio::select! {
+        () = reading => false,
+        () = writing => false,
+        () = abort.notified() => true,
+    };
+    drop(connection);
+    if !aborted {
+        // Sends close_notify on TLS, then ends the TCP stream.
+        let _ = tokio::time::timeout(t1, write.shutdown()).await;
     }
 }
 
 async fn timer_task(shared: Arc<Shared>, notify: Arc<Notify>) {
     while !shared.shutdown.load(Ordering::SeqCst) {
+        // Created before the deadline is read, so a change in between still wakes it.
+        let notified = notify.notified();
         let now = shared.now();
         let deadline = shared.lock().deadline;
         match deadline {
@@ -535,11 +559,7 @@ async fn timer_task(shared: Arc<Shared>, notify: Arc<Notify>) {
             }
             deadline => {
                 let wait = deadline.map_or(Duration::from_secs(1), |at| at.saturating_duration_since(now)).max(Duration::from_millis(1));
-                let notified = notify.notified();
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = notified => {}
-                }
+                let _ = tokio::time::timeout(wait, notified).await;
             }
         }
     }
@@ -580,9 +600,10 @@ impl AsyncServerHandle {
         self.shared.apply(ca, ioa, value.into(), Some(time))
     }
 
-    /// The current value of a point.
+    /// The current value of a point; `None` for an unknown one, and always from inside a command
+    /// handler, which has the points as an argument.
     pub fn value(&self, ca: CommonAddress, ioa: Ioa) -> Option<Value> {
-        self.shared.lock().station.database().value(ca, ioa)
+        self.shared.value(ca, ioa)
     }
 
     /// Terminates a [pending](crate::Decision::Pending) execute, positively when `success`,
@@ -607,16 +628,22 @@ impl AsyncServerHandle {
     /// # }
     /// ```
     pub async fn next_event(&self, max_wait: Duration) -> Option<ServerEvent> {
-        let until = tokio::time::Instant::now() + max_wait;
-        loop {
-            let notified = self.notify.notified();
-            if let Some((e, _)) = self.shared.lock().pop_event() {
-                return Some(e);
+        self.next_event_with_peer(max_wait).await.map(|(event, _)| event)
+    }
+
+    /// The next event with the remote address of its connection, also for a connection that
+    /// ended since.
+    pub async fn next_event_with_peer(&self, max_wait: Duration) -> Option<(ServerEvent, Option<SocketAddr>)> {
+        let wait = async {
+            loop {
+                let notified = self.notify.notified();
+                if let Some(event) = self.shared.try_event() {
+                    return event;
+                }
+                notified.await;
             }
-            if tokio::time::timeout_at(until, notified).await.is_err() {
-                return self.shared.lock().pop_event().map(|(e, _)| e);
-            }
-        }
+        };
+        tokio::time::timeout(max_wait, wait).await.ok()
     }
 
     /// Returns the remote socket address while this connection is registered.
@@ -627,7 +654,20 @@ impl AsyncServerHandle {
 
     /// The number of open connections.
     pub fn connections(&self) -> usize {
-        self.shared.lock().station.connections().count()
+        self.shared.connections()
+    }
+
+    /// The connections refused because the server was full; see
+    /// [`ServerBuilder::max_connections`].
+    pub fn refused_connections(&self) -> u64 {
+        self.shared.refused()
+    }
+
+    /// The certificate the peer of a TLS connection presented, as
+    /// [`ServerHandle::peer_certificate`](crate::ServerHandle::peer_certificate).
+    #[cfg(feature = "tls")]
+    pub fn peer_certificate(&self, id: ConnectionId) -> Option<rustls::pki_types::CertificateDer<'static>> {
+        self.shared.peer_certificate(id)
     }
 
     /// The address the server listens on.
@@ -635,11 +675,38 @@ impl AsyncServerHandle {
         self.shared.local
     }
 
-    /// Stops accepting, closes every connection and ends [`AsyncServer::run`].
+    /// Stops accepting, closes every connection and ends [`AsyncServer::run`]. The connections
+    /// and the commands still pending on them are reported as events.
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.close_all();
-        self.notify.notify_waiters();
+        self.shared.stop();
         self.stop.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::station::{Database, ServerEvent};
+
+    /// Only the write deadline can end this connection: the pipe is full after ten frames, far
+    /// below the octet limit, and the link itself waits for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_takes_no_octets_for_t1_ends() {
+        let shared = crate::Server::builder().into_shared(Database::new(), ([127, 0, 0, 1], 2404).into(), Box::new(|| {})).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 50_000));
+        let (stream, mut remote) = tokio::io::duplex(64);
+        let admission = shared.admit(peer).unwrap();
+        let begun = tokio::time::Instant::now();
+        let connection = tokio::spawn(serve(Arc::clone(&shared), admission, peer, Certificate::default(), stream));
+        for _ in 0..20 {
+            remote.write_all(&[0x68, 4, 0x43, 0, 0, 0]).await.unwrap();
+        }
+        connection.await.unwrap();
+        // t1 for the write, and t1 for ending the stream the peer does not read either.
+        assert!((shared.link.t1..=shared.link.t1 * 2).contains(&begun.elapsed()), "{:?}", begun.elapsed());
+        assert_eq!(shared.connections(), 0);
+        let mut events = core::iter::from_fn(|| shared.try_event());
+        assert!(events.any(|(e, _)| matches!(e, ServerEvent::Disconnected { .. })));
     }
 }

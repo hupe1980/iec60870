@@ -1,8 +1,12 @@
 # iec60870
 
-IEC 60870-5-101 and -104 telecontrol for Rust. Build a controlling station that reads and commands remote points, or an outstation that serves them. The ASDU codec and link state machines run on `no_std` with an allocator. The default build adds blocking IEC 104 stations over TCP.
+A Rust library and CLI for IEC 60870-5-104 and -101 telecontrol. Build a SCADA client that reads and commands remote points, or an outstation that serves them, over TCP, mutual TLS or serial. Blocking, Tokio and `no_std`.
 
-[Getting started](https://hupe1980.github.io/iec60870/docs/getting-started/) · [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) · [Interoperability statement](https://hupe1980.github.io/iec60870/docs/pics/)
+[Getting started](https://hupe1980.github.io/iec60870/docs/getting-started/) · [Outstation](https://hupe1980.github.io/iec60870/docs/outstation/) · [API](https://docs.rs/iec60870) · [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) · [Interoperability statement](https://hupe1980.github.io/iec60870/docs/pics/)
+
+## Status
+
+Usable in both roles over IEC 104 and IEC 101, and tested in CI against lib60870-C and Wireshark. Before 1.0 a minor release may break the API; see the [changelog](CHANGELOG.md). It is not laboratory-certified and does not implement IEC 62351-5 application authentication. Report vulnerabilities through [SECURITY.md](SECURITY.md).
 
 ## Install the CLI with Homebrew
 
@@ -36,7 +40,7 @@ while let Some(event) = events.next().await {
 }
 ```
 
-The session interrogates on every connect and reconnects with jittered backoff, so masters behind a restarted gateway do not reconnect in lock-step. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
+The session interrogates on every connect and reconnects with jittered backoff, so masters behind a restarted gateway spread out. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
 
 ## Encode and decode a measurement
 
@@ -85,7 +89,7 @@ For bare metal, disable default features and enable the links you need. The [emb
 
 Run `just` to list recipes. Use `just check` for formatting, Clippy and tests, `just docs` to build the all-features Rust API reference, and `just serve` to preview the Zola site in `site/`.
 
-The [conformance report](https://hupe1980.github.io/iec60870/docs/conformance/) maps protocol procedures to tests, independent peers and remaining gaps. Run `just interop` with Docker and tshark 4.6 or newer for peer and dissector checks. After an intentional behavior change, run `just refresh-conformance` and review the generated changes.
+The [conformance report](https://hupe1980.github.io/iec60870/docs/conformance/) maps protocol procedures to tests and independent peers. Run `just interop` with Docker and tshark 4.6 or newer for peer and dissector checks. After an intentional behavior change, run `just refresh-conformance` and review the generated changes.
 
 ## License
 

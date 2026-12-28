@@ -67,8 +67,7 @@
   "programmingLanguage": "Rust",
   "runtimePlatform": "Rust 1.88+",
   "license": {{ config.extra.license | json_encode | safe }},
-  "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} },
-  "applicationCategory": "DeveloperApplication"
+  "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} }
 }
 {%- endblock %}
 </script>

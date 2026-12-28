@@ -18,7 +18,7 @@ use iec60870::station::{self, CommandHandler, ConnectionId, ControlledStation, G
 struct Yes;
 
 impl CommandHandler for Yes {
-    fn execute(&mut self, _: &CommandRequest) -> Decision {
+    fn execute(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Decision {
         Decision::Accept
     }
 }

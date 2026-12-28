@@ -95,6 +95,7 @@ fn mutual_handshake_then_startdt_and_an_asdu_over_tls() {
     let (client_events, on_client) = recorder();
     let server_tls = server_cfg(&pki).on_event(on_server);
     let client_tls = client_cfg(&pki).on_event(on_client);
+    let preferred = client_tls.rustls_config().crypto_provider().kx_groups[0].name().as_str().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let outstation = thread::spawn(move || {
@@ -128,8 +129,8 @@ fn mutual_handshake_then_startdt_and_an_asdu_over_tls() {
     match &server_events[..] {
         [SecurityEvent::Established { version, suite, key_exchange, peer_subject, .. }] => {
             assert_eq!(*version, "TLSv1_3");
-            let expected = if cfg!(feature = "tls-aws-lc-rs") { "X25519MLKEM768" } else { "X25519" };
-            assert_eq!(*key_exchange, expected);
+            assert_eq!(*key_exchange, preferred, "the provider's first group");
+            assert!(!cfg!(feature = "tls-aws-lc-rs") || *key_exchange == "X25519MLKEM768");
             assert!(suite.starts_with("TLS13_AES_256_GCM"), "{suite}");
             assert!(peer_subject.as_deref().unwrap().contains("CN=master-1"));
         }
@@ -425,9 +426,97 @@ async fn a_session_over_tls_starts_and_an_untrusted_outstation_never_does() {
     let (_untrusting, mut events) = Client::builder().tls("localhost", client_cfg(&Pki::new())).session(addr).backoff(quick).spawn();
     for _ in 0..3 {
         match tokio::time::timeout(Duration::from_secs(5), events.next()).await.unwrap().unwrap() {
-            SessionEvent::Disconnected { reason: iec60870::Error::Io(e), .. } => drop(tls_cause(&e)), // a TLS refusal, not a TCP error
+            SessionEvent::Disconnected { reason: Error::Io(e), .. } => drop(tls_cause(&e)), // a TLS refusal, not a TCP error
             other => panic!("{other:?}"),
         }
     }
+    handle.shutdown();
+}
+
+/// Trust anchors with the CA's revocation list, naming `revoked`.
+fn with_crl(pki: &Pki, revoked: &[&tls_support::Identity]) -> String {
+    pki.ca.cert.clone() + &pki.ca.crl(revoked)
+}
+
+#[test]
+fn a_revoked_certificate_is_refused_in_both_roles() {
+    let pki = Pki::new();
+    let handshake = |server_ca: &str, client_ca: &str| {
+        let server = TlsServerConfig::from_pem(server_ca.as_bytes(), pki.server.cert.as_bytes(), pki.server.key.as_bytes()).unwrap();
+        let client = TlsClientConfig::from_pem(client_ca.as_bytes(), pki.client.cert.as_bytes(), pki.client.key.as_bytes()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepting = thread::spawn(move || cs104::accept_tls(&listener, &server, quick()).map(drop));
+        // Under TLS 1.3 the client finishes before the server has judged its certificate.
+        let connected = cs104::connect_tls(addr, "localhost", &client, quick()).map(drop);
+        (accepting.join().unwrap(), connected)
+    };
+    let (accepted, connected) = handshake(&with_crl(&pki, &[]), &with_crl(&pki, &[]));
+    assert!(accepted.is_ok() && connected.is_ok(), "{accepted:?} {connected:?}");
+    let (accepted, _) = handshake(&with_crl(&pki, &[&pki.client]), &pki.ca.cert);
+    assert!(accepted.unwrap_err().to_string().contains("evoked"));
+    let (_, connected) = handshake(&pki.ca.cert, &with_crl(&pki, &[&pki.server]));
+    assert!(connected.unwrap_err().to_string().contains("evoked"));
+}
+
+#[test]
+fn a_reconnection_is_a_full_handshake() {
+    let pki = Pki::new();
+    let server = Server::builder().tls(server_cfg(&pki)).bind("127.0.0.1:0", database()).unwrap();
+    let handle = server.spawn(|_: &CommandRequest| Decision::Accept).unwrap();
+    // A client that would resume, under each version.
+    for version in PROTOCOL_VERSIONS {
+        let ours = client_cfg(&pki);
+        let mut config = rustls::ClientConfig::clone(ours.rustls_config());
+        config.resumption = rustls::client::Resumption::in_memory_sessions(8);
+        let mut limited = rustls::ClientConfig::builder_with_provider(Arc::clone(config.crypto_provider()))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates({
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in rustls::pki_types::pem::PemObject::pem_slice_iter(pki.ca.cert.as_bytes()) {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+                roots
+            })
+            .with_no_client_auth();
+        limited.client_auth_cert_resolver = Arc::clone(&config.client_auth_cert_resolver);
+        limited.resumption = config.resumption;
+        let limited = Arc::new(limited);
+        for _ in 0..2 {
+            let name = "localhost".try_into().unwrap();
+            let mut tls = rustls::ClientConnection::new(Arc::clone(&limited), name).unwrap();
+            let mut tcp = TcpStream::connect(handle.local_addr()).unwrap();
+            let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+            stream.write_all(&[0x68, 4, 7, 0, 0, 0]).unwrap();
+            std::io::Read::read_exact(&mut stream, &mut [0; 6]).unwrap();
+            assert_eq!(tls.handshake_kind(), Some(rustls::HandshakeKind::Full), "{version:?}");
+        }
+    }
+    handle.shutdown();
+}
+
+/// The certificate decides who may operate: the handler sees it through the server's handle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_learns_the_certificate_of_the_peer() {
+    let pki = Pki::new();
+    let expected: rustls::pki_types::CertificateDer<'static> = rustls::pki_types::pem::PemObject::from_pem_slice(pki.client.cert.as_bytes()).unwrap();
+
+    let server = Server::builder().tls(server_cfg(&pki)).bind("127.0.0.1:0", database()).unwrap();
+    let (blocking, allowed) = (server.handle(), expected.clone());
+    let h = blocking.clone();
+    server.spawn(move |r: &CommandRequest| Decision::from(h.peer_certificate(r.connection).as_ref() == Some(&allowed))).unwrap();
+    let mut client = AsyncClient::connect_tls(blocking.local_addr(), "localhost", &client_cfg(&pki)).await.unwrap();
+    client.start().await.unwrap();
+    client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().await.unwrap();
+    blocking.shutdown();
+
+    let server = Server::builder().tls(server_cfg(&pki)).bind_async("127.0.0.1:0", database()).await.unwrap();
+    let handle = server.handle();
+    let h = handle.clone();
+    tokio::spawn(server.run(move |r: &CommandRequest| Decision::from(h.peer_certificate(r.connection).as_ref() == Some(&expected))));
+    let mut client = AsyncClient::connect_tls(handle.local_addr(), "localhost", &client_cfg(&pki)).await.unwrap();
+    client.start().await.unwrap();
+    client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().await.unwrap();
     handle.shutdown();
 }

@@ -36,14 +36,14 @@ pub struct Recorder {
 }
 
 impl CommandHandler for Recorder {
-    fn execute(&mut self, r: &CommandRequest) -> Decision {
+    fn execute(&mut self, r: &CommandRequest, _: &dyn PointSource) -> Decision {
         self.executes.push(*r);
         if self.pending { Decision::Pending } else { Decision::from(!self.refuse) }
     }
     fn feedback(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Option<(Ioa, Value)> {
         self.feedback
     }
-    fn select(&mut self, r: &CommandRequest) -> Decision {
+    fn select(&mut self, r: &CommandRequest, _: &dyn PointSource) -> Decision {
         self.selects.push(*r);
         Decision::from(!self.refuse)
     }

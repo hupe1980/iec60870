@@ -1,11 +1,11 @@
 [package]
 name = "iec60870"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
-description = "IEC 60870-5-101/104 in Rust: the ASDU codec, the 104 APCI link and the 101 FT 1.2 link, controlling and controlled stations, TLS. Panic-free, sans-IO, no_std-capable."
+description = "IEC 60870-5-104 and -101 (IEC 104, SCADA telecontrol): clients and outstations over TCP, mutual TLS and serial, blocking, Tokio or no_std, with a CLI."
 repository = "https://github.com/hupe1980/iec60870"
 homepage = "https://hupe1980.github.io/iec60870"
 documentation = "https://docs.rs/iec60870"
@@ -17,7 +17,7 @@ include = [
     "/src/**/*.rs", "/examples/demo-bay.toml", "/src/tls/deviations.md", "/examples/*.rs", "/tests/**/*.rs",
     "/tests/interop/**/*.c", "/tests/interop/**/*.h", "/tests/interop/**/Dockerfile*",
     "/tests/interop/LIB60870_COMMIT", "/tests/interop/cs101/run.sh",
-    "/README.md", "/CHANGELOG.md", "/LICENSE-*", "/Cargo.lock", "/clippy.toml", "/rustfmt.toml",
+    "/README.md", "/SECURITY.md", "/CHANGELOG.md", "/LICENSE-*", "/Cargo.lock", "/clippy.toml", "/rustfmt.toml",
 ]
 
 [[bin]]
@@ -72,7 +72,7 @@ tempfile = { version = "3", optional = true }
 serde = { version = "1", optional = true, default-features = false }
 toml = { version = "1", optional = true, default-features = false, features = ["std", "parse", "serde"] }
 clap = { version = "4.5", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 cap-std = { version = "4", optional = true }
 cap-fs-ext = { version = "4", optional = true }
 tokio = { version = "1.38", optional = true, default-features = false, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
@@ -85,7 +85,7 @@ tokio-rustls = { version = "0.26.2", optional = true, default-features = false, 
 tempfile = "3"
 tokio = { version = "1.38", default-features = false, features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "test-util", "sync"] }
 proptest = "1"
-serde_json = "1"
+serde_json = "1.0.157"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The post-quantum handshake test installs aws-lc-rs as the process provider.
 rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
@@ -155,6 +155,11 @@ required-features = ["cs104"]
 [[test]]
 name = "cs104_adapters"
 path = "tests/cs104_adapters.rs"
+required-features = ["cs104", "std", "tokio"]
+
+[[test]]
+name = "hostile_peers"
+path = "tests/hostile_peers.rs"
 required-features = ["cs104", "std", "tokio"]
 
 [[test]]

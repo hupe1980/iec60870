@@ -57,6 +57,10 @@ pub use apci::{Apci, Apdu, DEFAULT_PORT, DEFAULT_TLS_PORT, FrameError, FrameSpli
 pub use config::{Config, ConfigError, Role, Timer};
 pub use link::{Awaiting, CloseReason, CommandError, Cs104Link, Event, State, SubmitError};
 #[cfg(feature = "std")]
+pub(crate) use tcp::dial;
+#[cfg(feature = "tokio")]
+pub(crate) use tcp::dial_async;
+#[cfg(feature = "std")]
 pub use tcp::{accept, connect};
 #[cfg(feature = "tokio")]
 pub use tcp::{accept_async, connect_async};

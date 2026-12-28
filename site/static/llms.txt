@@ -1,0 +1,20 @@
+# iec60870
+
+> Rust library and CLI for IEC 60870-5-104 (TCP, TLS) and IEC 60870-5-101 (serial) telecontrol. Implements the controlling station (client, SCADA master) and the controlled station (server, outstation). Blocking, Tokio and no_std. MIT or Apache-2.0.
+
+Add it with `cargo add iec60870`. Entry points: `Client`, `AsyncClient` and `Session` (reconnecting) for a master; `Server` and `AsyncServer` for an outstation; `Asdu` for the codec.
+
+## Guides
+
+- [Getting started](https://hupe1980.github.io/iec60870/docs/getting-started/): client, reconnecting session, time tags
+- [Outstation](https://hupe1980.github.io/iec60870/docs/outstation/): points, commands, interlocks, connection limits
+- [Command line](https://hupe1980.github.io/iec60870/docs/cli/): decode, pcap, simulator, client
+- [Mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/): IEC 62351-3, revocation, FIPS, post-quantum
+- [File transfer](https://hupe1980.github.io/iec60870/docs/file-stores/): list and download station files
+
+## Reference
+
+- [Interoperability statement](https://hupe1980.github.io/iec60870/docs/pics/): ASDU types, procedures, defaults
+- [Conformance evidence](https://hupe1980.github.io/iec60870/docs/conformance/): tests and independent peers per procedure
+- [API](https://docs.rs/iec60870)
+- [Source](https://github.com/hupe1980/iec60870)

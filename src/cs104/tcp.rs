@@ -31,17 +31,29 @@ fn invalid(e: impl Into<std::boxed::Box<dyn core::error::Error + Send + Sync>>) 
 /// ```
 pub fn connect(addr: impl ToSocketAddrs, config: Config) -> io::Result<BlockingDriver<Cs104Link, TcpStream>> {
     let link = Cs104Link::new(Role::Controlling, config).map_err(invalid)?;
-    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
+    Ok(BlockingDriver::new(link, dial(addr, &config)?))
+}
+
+/// Connects within t0 per address tried. A write fails when the peer takes no octets for t1.
+pub(crate) fn dial(addr: impl ToSocketAddrs, config: &Config) -> io::Result<TcpStream> {
+    let mut last = no_address();
     for addr in addr.to_socket_addrs()? {
         match TcpStream::connect_timeout(&addr, config.t0) {
-            Ok(stream) => {
-                stream.set_nodelay(true)?;
-                return Ok(BlockingDriver::new(link, stream));
-            }
+            Ok(stream) => return prepare(stream, config),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+pub(crate) fn prepare(stream: TcpStream, config: &Config) -> io::Result<TcpStream> {
+    stream.set_nodelay(true)?;
+    crate::driver::socket_timeout(stream.set_write_timeout(Some(config.t1)))?;
+    Ok(stream)
+}
+
+fn no_address() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to")
 }
 
 /// Accepts the next connection on `listener` as the controlled station and returns the link
@@ -49,8 +61,7 @@ pub fn connect(addr: impl ToSocketAddrs, config: Config) -> io::Result<BlockingD
 pub fn accept(listener: &TcpListener, config: Config) -> io::Result<(BlockingDriver<Cs104Link, TcpStream>, SocketAddr)> {
     let link = Cs104Link::new(Role::Controlled, config).map_err(invalid)?;
     let (stream, peer) = listener.accept()?;
-    stream.set_nodelay(true)?;
-    Ok((BlockingDriver::new(link, stream), peer))
+    Ok((BlockingDriver::new(link, prepare(stream, &config)?), peer))
 }
 
 impl<T: Transport> BlockingDriver<Cs104Link, T> {
@@ -83,16 +94,30 @@ mod tokio_io {
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
-    use super::invalid;
+    use super::{invalid, no_address};
     use crate::cs104::{CommandError, Config, Cs104Link, Role, SubmitError};
     use crate::driver::TokioDriver;
 
-    /// [`connect`](super::connect) over Tokio: connects within `config.t0`.
+    /// [`connect`](super::connect) over Tokio: connects within `config.t0` per address tried.
     pub async fn connect_async(addr: impl ToSocketAddrs, config: Config) -> io::Result<TokioDriver<Cs104Link, TcpStream>> {
         let link = Cs104Link::new(Role::Controlling, config).map_err(invalid)?;
-        let stream = tokio::time::timeout(config.t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        stream.set_nodelay(true)?;
-        Ok(TokioDriver::new(link, stream))
+        Ok(TokioDriver::new(link, dial_async(addr, &config).await?))
+    }
+
+    /// Connects within t0 per address tried.
+    pub(crate) async fn dial_async(addr: impl ToSocketAddrs, config: &Config) -> io::Result<TcpStream> {
+        let mut last = no_address();
+        for addr in tokio::net::lookup_host(addr).await? {
+            match tokio::time::timeout(config.t0, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Ok(Err(e)) => last = e,
+                Err(_) => last = io::ErrorKind::TimedOut.into(),
+            }
+        }
+        Err(last)
     }
 
     /// [`accept`](super::accept) over Tokio.
@@ -126,5 +151,7 @@ mod tokio_io {
     }
 }
 
+#[cfg(feature = "tokio")]
+pub(crate) use tokio_io::dial_async;
 #[cfg(feature = "tokio")]
 pub use tokio_io::{accept_async, connect_async};

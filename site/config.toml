@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/iec60870"
 title = "iec60870"
-description = "IEC 60870-5-104 and -101 in Rust: a panic-free ASDU codec, sans-IO 104 and 101 links, controlling and controlled stations with select-before-operate, and mutual TLS. Checked against Wireshark and lib60870-C. no_std-capable, MIT or Apache-2.0."
+description = "Rust library and CLI for IEC 60870-5-104 and -101 telecontrol: clients and outstations with select-before-operate, mutual TLS, Tokio and no_std. Tested against lib60870-C and Wireshark."
 default_language = "en"
 author = "Frank Hübner"
 
@@ -33,3 +33,13 @@ license = "MIT OR Apache-2.0"
 [[extra.nav]]
 name = "Docs"
 path = "docs/"
+
+[[extra.nav]]
+name = "API"
+path = "https://docs.rs/iec60870"
+external = true
+
+[[extra.nav]]
+name = "GitHub"
+path = "https://github.com/hupe1980/iec60870"
+external = true

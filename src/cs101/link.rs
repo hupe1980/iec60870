@@ -73,14 +73,12 @@ pub enum Event {
         /// The ASDU octets.
         asdu: Vec<u8>,
     },
-    /// The peer confirmed the `count` oldest ASDUs submitted for `station` in `class`.
+    /// The peer confirmed the oldest ASDU submitted for `station` in `class`.
     Acknowledged {
         /// The station.
         station: LinkAddress,
         /// The class.
         class: Class,
-        /// How many (always 1 on FT 1.2, kept for symmetry with the 104 link).
-        count: u16,
     },
     /// The link gave up on the oldest ASDU submitted for `station` in `class`: it may or may
     /// not have arrived. The link never sends it again by itself.
@@ -158,7 +156,11 @@ pub struct Stats {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerState {
-    Down { retry_at: Instant },
+    Down {
+        retry_at: Instant,
+    },
+    /// It answered the status request; the reset waits for the line.
+    Answered,
     Up,
 }
 
@@ -212,8 +214,18 @@ struct Outstanding {
     kind: Kind,
     fcv: bool,
     frame: Vec<u8>,
+    first_sent: Instant,
     sent_at: Instant,
     repeats: u8,
+}
+
+/// The line is kept free of requests while answers to repetitions may still arrive. FT 1.2
+/// answers carry no number, so the next request would take one of them for its own.
+#[derive(Clone, Copy, Debug)]
+struct Quiet {
+    /// Answers that may still come.
+    answers: u8,
+    until: Instant,
 }
 
 /// The secondary half: what a secondary (and each end of a balanced link) remembers.
@@ -245,8 +257,8 @@ enum Received {
 /// [`close`](Self::close).
 ///
 /// Every ASDU it accepts ends in exactly one of [`Event::Acknowledged`],
-/// [`Event::Unconfirmed`] or [`Event::Closed`], and is delivered to the peer's station at most
-/// once.
+/// [`Event::Unconfirmed`] or [`Event::Closed`] unless [`withdraw`](Self::withdraw) took it back,
+/// and is delivered to the peer's station at most once.
 ///
 /// ```
 /// use iec60870::cs101::{Class, Config, Cs101Link, Event, LinkAddress};
@@ -298,6 +310,7 @@ pub struct Cs101Link {
     peers: Vec<Peer>,
     cursor: usize,
     outstanding: Option<Outstanding>,
+    quiet: Option<Quiet>,
     broadcasts: VecDeque<(Class, Vec<u8>)>,
     secondary: Option<SecondaryHalf>,
 }
@@ -319,6 +332,7 @@ impl Cs101Link {
             peers,
             cursor: 0,
             outstanding: None,
+            quiet: None,
             broadcasts: VecDeque::new(),
             secondary: has_secondary.then(SecondaryHalf::default),
         })
@@ -446,6 +460,25 @@ impl Cs101Link {
         Ok(())
     }
 
+    /// Takes a queued ASDU back; false if it is not queued or its transmission has begun.
+    /// It ends without an event.
+    pub fn withdraw(&mut self, asdu: &[u8]) -> bool {
+        let sending = self.outstanding.as_ref().map(|out| (out.peer, out.kind));
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            for class in [Class::One, Class::Two] {
+                let begun = usize::from(sending == Some((index, Kind::UserData(class))));
+                if let Some(queue) = peer.queues.get_mut(class.index())
+                    && let Some(at) = queue.iter().skip(begun).position(|queued| queued == asdu)
+                {
+                    queue.remove(begun + at);
+                    self.deadline_dirty = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Signals (on the secondary half) that the station cannot take more user data: answers
     /// carry DFC and user data is refused with a negative acknowledgment until cleared.
     pub fn set_busy(&mut self, busy: bool) {
@@ -490,10 +523,11 @@ impl Cs101Link {
         if self.closed {
             return;
         }
-        if let Some(out) = self.outstanding.as_mut()
-            && now >= out.sent_at + self.config.response_timeout
-        {
-            if out.repeats < self.config.retries {
+        let expired = self.response_deadline().is_some_and(|at| now >= at);
+        // A silent station on a shared line must not cost the others its repetitions.
+        let shared = self.peers.len() > 1;
+        if expired && let Some(out) = self.outstanding.as_mut() {
+            if out.repeats < self.config.retries && !(shared && out.kind == Kind::Status) {
                 out.repeats += 1;
                 out.sent_at = now;
                 let frame = out.frame.clone();
@@ -502,6 +536,11 @@ impl Cs101Link {
             } else if let Some(out) = self.outstanding.take() {
                 if let Kind::UserData(class) = out.kind {
                     self.unconfirm_peer_data(out.peer, class);
+                }
+                // A status answer names its station; every other late answer would pass for the
+                // next request's.
+                if out.kind != Kind::Status {
+                    self.hold(&out, out.repeats.saturating_add(1), now);
                 }
                 self.fail_peer(out.peer, StopReason::NoResponse, now + self.config.reset_interval);
             }
@@ -614,7 +653,22 @@ impl Cs101Link {
     // ── primary half ──────────────────────────────────────────────────────────
 
     fn on_response(&mut self, function: SecondaryFunction, acd: bool, dfc: bool, address: Option<LinkAddress>, data: Vec<u8>, now: Instant) {
+        // A status answer names its station and commits to nothing: it counts even when it comes
+        // after the request was given up.
+        let awaited = self.outstanding.as_ref().map(|out| out.peer);
+        if function == SecondaryFunction::LinkStatus
+            && let Some((_, peer)) = self.peers.iter_mut().enumerate().find(|(i, p)| Some(p.address) == address && awaited != Some(*i))
+            && matches!(peer.state, PeerState::Down { .. })
+        {
+            peer.state = PeerState::Answered;
+        }
         let Some(out) = self.outstanding.take() else {
+            if let Some(quiet) = self.quiet.as_mut() {
+                quiet.answers = quiet.answers.saturating_sub(1);
+                if quiet.answers == 0 {
+                    self.quiet = None;
+                }
+            }
             return bump(&mut self.stats.unexpected);
         };
         let unbalanced = self.mode == Mode::Primary;
@@ -624,9 +678,16 @@ impl Cs101Link {
             return bump(&mut self.stats.foreign_address);
         }
         let station = peer.address;
+        let mut demand = acd;
         let done = match (out.kind, function) {
             (Kind::Status, SecondaryFunction::LinkStatus) => {
                 peer.dfc = dfc;
+                if out.repeats > 0 {
+                    // A late answer must not confirm the reset: send it after the hold.
+                    peer.state = PeerState::Answered;
+                    self.hold(&out, out.repeats, now);
+                    return;
+                }
                 self.send(out.peer, Kind::Reset, PrimaryFunction::ResetRemoteLink, false, &[], now);
                 return;
             }
@@ -637,10 +698,10 @@ impl Cs101Link {
                 self.out.push_back(Output::Event(Event::Started { station }));
                 true
             }
-            (Kind::Probe, SecondaryFunction::LinkStatus) | (Kind::Test, SecondaryFunction::Ack) => true,
+            (Kind::Probe, SecondaryFunction::LinkStatus) | (Kind::Test, SecondaryFunction::Ack | SecondaryFunction::NotImplemented) => true,
             (Kind::UserData(class), SecondaryFunction::Ack) => {
                 if peer.queues.get_mut(class.index()).and_then(VecDeque::pop_front).is_some() {
-                    self.out.push_back(Output::Event(Event::Acknowledged { station, class, count: 1 }));
+                    self.out.push_back(Output::Event(Event::Acknowledged { station, class }));
                 }
                 true
             }
@@ -656,15 +717,25 @@ impl Cs101Link {
                 self.out.push_back(Output::Event(Event::Asdu { station, asdu: data }));
                 true
             }
-            (Kind::Request(class), SecondaryFunction::NoData | SecondaryFunction::Ack | SecondaryFunction::Nack) => {
+            (Kind::Request(class), SecondaryFunction::NoData | SecondaryFunction::Ack | SecondaryFunction::Nack | SecondaryFunction::NotImplemented) => {
                 if class == Class::Two {
                     peer.class2_at = now + self.config.poll_interval;
+                } else {
+                    // Access demand without class 1 data would be asked about forever.
+                    demand = false;
                 }
                 true
             }
             (Kind::Status | Kind::Reset, _) => false,
             (_, SecondaryFunction::NotFunctioning) => {
-                // The station lost its link state: what was in flight was not accepted.
+                // The station lost its link state. What was sent once was not accepted; what was
+                // repeated may have been, before it did.
+                if out.repeats > 0
+                    && let Kind::UserData(class) = out.kind
+                {
+                    self.unconfirm_peer_data(out.peer, class);
+                }
+                self.hold(&out, out.repeats, now);
                 self.fail_peer(out.peer, StopReason::NotFunctioning, now);
                 return;
             }
@@ -674,19 +745,37 @@ impl Cs101Link {
             self.outstanding = Some(out);
             return bump(&mut self.stats.unexpected);
         }
+        self.hold(&out, out.repeats, now);
         let Some(peer) = self.peers.get_mut(out.peer) else { return };
         if out.fcv {
             peer.next_fcb = !peer.next_fcb;
         }
         peer.last_exchange = now;
         peer.dfc = dfc;
-        if unbalanced {
-            peer.acd = acd;
-            if acd {
-                // Access demand: the station keeps the turn for its class 1 data.
-                self.cursor = out.peer;
-            }
+        if dfc {
+            peer.hold_until = now + self.config.poll_interval;
         }
+        if unbalanced {
+            peer.acd = demand;
+        }
+    }
+
+    /// Keeps the line quiet for the `answers` to `out` that may still arrive. The line's delay
+    /// is taken to be at most the time since the first transmission, so the answer to the last
+    /// one is due that long after it. On a balanced line it may also wait behind a frame of the
+    /// peer's own, which the response timeout covers.
+    fn hold(&mut self, out: &Outstanding, answers: u8, now: Instant) {
+        if answers > 0 {
+            let margin = if self.mode == Mode::Primary { self.config.char_timeout } else { self.config.response_timeout };
+            let until = out.sent_at + now.saturating_duration_since(out.first_sent) + margin;
+            self.quiet = Some(Quiet { answers, until });
+        }
+    }
+
+    /// When the outstanding request is repeated or given up: never while a frame is arriving.
+    fn response_deadline(&self) -> Option<Instant> {
+        let at = self.outstanding.as_ref()?.sent_at + self.config.response_timeout;
+        Some(self.splitter.receiving_until().map_or(at, |until| at.max(until)))
     }
 
     fn unconfirm_peer_data(&mut self, index: usize, class: Class) {
@@ -714,6 +803,10 @@ impl Cs101Link {
         if self.closed || self.outstanding.is_some() || self.mode == Mode::Secondary {
             return;
         }
+        if self.quiet.is_some_and(|q| now < q.until) {
+            return;
+        }
+        self.quiet = None;
         while let Some((class, asdu)) = self.broadcasts.pop_front()
             && let Some(broadcast) = self.config.address_width.broadcast()
         {
@@ -721,7 +814,7 @@ impl Cs101Link {
             if let Ok(frame) = (Frame::Variable { control, address: broadcast, user_data: &asdu }).to_vec(self.config.address_width) {
                 self.transmit(&frame);
             }
-            self.out.push_back(Output::Event(Event::Acknowledged { station: broadcast, class, count: 1 }));
+            self.out.push_back(Output::Event(Event::Acknowledged { station: broadcast, class }));
         }
         let n = self.peers.len();
         for step in 0..n {
@@ -742,6 +835,7 @@ impl Cs101Link {
         let peer = self.peers.get(index)?;
         match peer.state {
             PeerState::Down { retry_at } => (now >= retry_at).then_some((Kind::Status, PrimaryFunction::RequestLinkStatus, false)),
+            PeerState::Answered => Some((Kind::Reset, PrimaryFunction::ResetRemoteLink, false)),
             PeerState::Up => {
                 if let Some(class) = peer.user_data() {
                     if !peer.dfc && now >= peer.hold_until {
@@ -769,8 +863,10 @@ impl Cs101Link {
     fn peer_due(&self, peer: &Peer) -> Option<Instant> {
         match peer.state {
             PeerState::Down { retry_at } => Some(retry_at),
+            PeerState::Answered => Some(Instant::ZERO),
             PeerState::Up => {
-                let data = peer.user_data().map(|_| peer.hold_until);
+                // An unbalanced primary learns the end of flow control from its polls.
+                let data = peer.user_data().filter(|_| !(peer.dfc && self.mode == Mode::Primary)).map(|_| peer.hold_until);
                 let poll = if self.mode == Mode::Primary {
                     if peer.acd { Some(Instant::ZERO) } else { Some(peer.class2_at) }
                 } else {
@@ -788,7 +884,7 @@ impl Cs101Link {
             if data.is_empty() { Frame::Fixed { control, address: peer.address } } else { Frame::Variable { control, address: peer.address, user_data: data } };
         let Ok(frame) = frame.to_vec(self.config.address_width) else { return };
         self.transmit(&frame);
-        self.outstanding = Some(Outstanding { peer: index, kind, fcv, frame, sent_at: now, repeats: 0 });
+        self.outstanding = Some(Outstanding { peer: index, kind, fcv, frame, first_sent: now, sent_at: now, repeats: 0 });
     }
 
     // ── secondary half ────────────────────────────────────────────────────────
@@ -868,7 +964,7 @@ impl Cs101Link {
         }
         sec.last_fcb = Some(fcb);
         if let Some((class, _)) = sec.in_flight.take() {
-            self.out.push_back(Output::Event(Event::Acknowledged { station: from, class, count: 1 }));
+            self.out.push_back(Output::Event(Event::Acknowledged { station: from, class }));
         }
         let answer = match function {
             PrimaryFunction::UserDataConfirmed if sec.busy => Answer::Fixed(SecondaryFunction::Nack),
@@ -927,8 +1023,11 @@ impl Cs101Link {
         if self.closed {
             return None;
         }
-        if let Some(out) = &self.outstanding {
-            return Some(out.sent_at + self.config.response_timeout);
+        if self.outstanding.is_some() {
+            return self.response_deadline();
+        }
+        if let Some(quiet) = self.quiet {
+            return Some(quiet.until);
         }
         self.peers.iter().filter_map(|p| self.peer_due(p)).min()
     }

@@ -117,3 +117,24 @@ fn stations_over_a_balanced_link() {
     let config = Config::default();
     Pair::new(Cs101Link::balanced(Role::Controlling, a, b, config).unwrap(), Cs101Link::balanced(Role::Controlled, b, a, config).unwrap()).gi_and_update();
 }
+
+#[test]
+fn a_command_queued_for_a_silent_station_is_withdrawn_when_it_times_out() {
+    let rtu = LinkAddress(9);
+    let config = Config { poll_interval: Duration::from_millis(20), ..Config::default() };
+    let mut p = Pair::new(Cs101Link::primary(&[rtu], config).unwrap(), Cs101Link::secondary(rtu, config).unwrap());
+    p.master.start(p.now).unwrap();
+    p.run(300);
+    assert!(p.master.is_started());
+    // The poll is on the line when both commands arrive: they queue in the link.
+    p.now += Duration::from_millis(20);
+    Protocol::handle_timeout(&mut p.master, p.now);
+    while Protocol::poll_output(&mut p.master).is_some() {}
+    for ioa in [1, 2] {
+        p.master.command(CA, Ioa(ioa), Command::single(true), p.now).unwrap();
+    }
+    assert_eq!(p.master.link().queued(rtu, iec60870::cs101::Class::One), 2);
+    p.now += Duration::from_secs(16);
+    Protocol::handle_timeout(&mut p.master, p.now);
+    assert_eq!(p.master.link().queued(rtu, iec60870::cs101::Class::One), 0, "nothing is left to be sent later");
+}

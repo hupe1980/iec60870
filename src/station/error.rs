@@ -16,6 +16,8 @@ use crate::types::Cot;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Awaiting {
+    /// Room on the link: the request was never sent, and will not be.
+    Transmission,
     /// The activation confirmation (ACTCON).
     Confirmation,
     /// The activation termination (ACTTERM) or the last reply.
@@ -29,6 +31,7 @@ pub enum Awaiting {
 impl fmt::Display for Awaiting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Awaiting::Transmission => "transmission; it was not sent",
             Awaiting::Confirmation => "the activation confirmation",
             Awaiting::Termination => "the activation termination",
             Awaiting::Response => "the response",
@@ -58,7 +61,8 @@ pub enum Error {
     },
     /// No answer within the configured timeout.
     Timeout(Awaiting),
-    /// The same request (type, common address, IOA) is still outstanding.
+    /// The same request (type, common address, IOA) is still outstanding, or was a command that
+    /// timed out and may still be answered.
     Busy,
     /// Data transfer is not started.
     NotStarted,

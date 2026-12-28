@@ -70,20 +70,24 @@ fn file_requests_validate_the_wire_address_before_connecting() {
 
 #[test]
 fn interrupted_download_never_publishes_partial_bytes() {
-    use iec60870::station::{FileInfo, FileStore};
+    use iec60870::station::{FileContent, FileInfo, FileStore, OpenFile};
     struct Interrupted(MemoryFileStore);
     impl FileStore for Interrupted {
         fn directory_with_limit(&self, ca: CommonAddress, limit: usize) -> Vec<FileInfo> {
             self.0.directory_with_limit(ca, limit)
         }
-        fn select(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<(FileName, u32)> {
-            self.0.select(ca, ioa, name)
+        fn open(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<OpenFile> {
+            let file = self.0.open(ca, ioa, name)?;
+            Some(OpenFile { content: Box::new(FirstRead(file.content)), ..file })
         }
-        fn read(&mut self, ca: CommonAddress, ioa: Ioa, name: FileName, offset: u32, buf: &mut [u8]) -> Option<usize> {
+    }
+    struct FirstRead(Box<dyn FileContent + Send>);
+    impl FileContent for FirstRead {
+        fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Option<usize> {
             if offset != 0 {
                 return None;
             }
-            self.0.read(ca, ioa, name, offset, buf)
+            self.0.read_at(offset, buf)
         }
     }
     let mut store = MemoryFileStore::new();

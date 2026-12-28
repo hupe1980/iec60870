@@ -146,7 +146,7 @@ a:hover { text-decoration-thickness: 2px; }
 .handbook h1 { font-size: clamp(2.2rem, 5vw, 4rem); }
 .section-title { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
 .section-title h2 { font-size: clamp(1.8rem, 3vw, 2.6rem); }
-.guides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; margin-top: 2rem; }
+.guides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; margin-top: 2rem; }
 .guide { display: block; background: var(--bg-soft); padding: 1.5rem; border: 1px solid var(--border); border-radius: var(--radius); text-decoration: none; }
 .guide-group { margin-top: 2.5rem; }
 .guide-group h2 { margin-bottom: 0; }
@@ -349,3 +349,7 @@ article > table { display: block; overflow-x: auto; }
 @media (max-width: 600px) {
   #results { position: fixed; inset: 3.2rem .75rem auto; width: auto; }
 }
+
+.faq { padding-bottom: clamp(2.5rem, 5vw, 5rem); }
+.faq h3 { margin: 1.8rem 0 .4rem; }
+.faq p { max-width: 44rem; margin: 0; color: var(--fg-muted); }

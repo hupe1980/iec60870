@@ -36,6 +36,6 @@ async fn demo_outstation() -> std::io::Result<String> {
     db.insert(CommonAddress(1), Ioa(200), 21.5f32);
     let server = AsyncServer::bind("127.0.0.1:0", db).await?;
     let addr = server.local_addr().to_string();
-    tokio::spawn(server.run(iec60870::station::RefuseCommands));
+    tokio::spawn(server.run(RefuseCommands));
     Ok(addr)
 }

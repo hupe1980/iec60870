@@ -50,7 +50,7 @@ fn malformed_end_marker_fails_request_and_releases_it() {
     let id = rig.master.directory(CA, rig.now).unwrap();
     let entry = InformationObject::new(Ioa(3), DirectoryEntry { name: 2, length: 3, status: FileStatus::LAST_FILE }).at(station_support::clock());
     rig.reply(&Asdu::new(CA, Cot::REQUEST, [entry.clone(), entry]));
-    assert!(rig.events.iter().any(|e| matches!(e,Event::Request {id:r,progress:Progress::Failed(iec60870::Error::InvalidDirectory)} if *r==id)));
+    assert!(rig.events.iter().any(|e| matches!(e,Event::Request {id:r,progress:Progress::Failed(Error::InvalidDirectory)} if *r==id)));
     assert!(rig.master.directory(CA, rig.now).is_ok());
 }
 
@@ -61,14 +61,14 @@ fn blocking_client_collects_complete_empty_and_unknown_directories() {
     db.insert(CommonAddress(2), Ioa(1), false);
     let server = iec60870::Server::builder().files(records()).bind("127.0.0.1:0", db).unwrap();
     let addr = server.local_addr().unwrap();
-    let handle = server.spawn(iec60870::station::RefuseCommands).unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
     let mut client = iec60870::Client::connect(addr).unwrap();
     client.start().unwrap();
     let listing = client.files(CA).unwrap();
     assert_eq!(listing.len(), 40);
     assert!(listing.iter().all(|f| f.name == FileName(2) && f.length == 3));
     assert_eq!(client.files(CommonAddress(2)).unwrap(), []);
-    assert!(matches!(client.files(CommonAddress(3)), Err(iec60870::Error::Negative {cot}) if cot.cause==Cause::UNKNOWN_COMMON_ADDRESS));
+    assert!(matches!(client.files(CommonAddress(3)), Err(Error::Negative {cot}) if cot.cause==Cause::UNKNOWN_COMMON_ADDRESS));
     handle.shutdown();
 }
 
@@ -78,7 +78,7 @@ async fn async_client_collects_directory_from_async_server() {
     let server = iec60870::Server::builder().files(records()).bind_async("127.0.0.1:0", database()).await.unwrap();
     let addr = server.local_addr();
     let handle = server.handle();
-    let task = tokio::spawn(server.run(iec60870::station::RefuseCommands));
+    let task = tokio::spawn(server.run(RefuseCommands));
     let mut client = iec60870::AsyncClient::connect(addr).await.unwrap();
     client.start().await.unwrap();
     assert_eq!(client.files(CA).await.unwrap().len(), 40);
@@ -97,7 +97,7 @@ fn oversized_directory_is_refused_before_any_partial_listing_is_returned() {
         rig.reply(&asdu);
     }
     assert!(!rig.master.is_pending(id));
-    assert!(rig.events.iter().any(|e| matches!(e, Event::Request { id:r, progress:Progress::Failed(iec60870::Error::InvalidDirectory)} if *r == id)));
+    assert!(rig.events.iter().any(|e| matches!(e, Event::Request { id:r, progress:Progress::Failed(Error::InvalidDirectory)} if *r == id)));
     assert!(!rig.events.iter().any(|e| matches!(e, Event::Directory { .. })));
 }
 
@@ -108,7 +108,7 @@ fn incomplete_directory_times_out_and_another_station_cannot_finish_it() {
     let entry = InformationObject::new(Ioa(1), DirectoryEntry { name: 1, length: 1, status: FileStatus::LAST_FILE }).at(station_support::clock());
     rig.reply(&Asdu::new(CommonAddress(2), Cot::REQUEST, entry));
     rig.advance(core::time::Duration::from_secs(2));
-    assert!(rig.events.iter().any(|e| matches!(e, Event::Request {id:r, progress:Progress::Failed(iec60870::Error::Timeout(_))} if *r == id)));
+    assert!(rig.events.iter().any(|e| matches!(e, Event::Request {id:r, progress:Progress::Failed(Error::Timeout(_))} if *r == id)));
     assert!(!rig.events.iter().any(|e| matches!(e, Event::Directory { .. })));
     assert!(rig.master.directory(CA, rig.now).is_ok());
 }
@@ -138,7 +138,7 @@ fn server_refuses_oversized_catalogs_and_unrepresentable_records() {
 fn one_shot_file_queries_can_discard_unrelated_events() {
     let server = iec60870::Server::builder().files(records()).bind("127.0.0.1:0", database()).unwrap();
     let addr = server.local_addr().unwrap();
-    let handle = server.spawn(iec60870::station::RefuseCommands).unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
     for buffer in [true, false] {
         let mut client = iec60870::Client::connect(addr).unwrap();
         if !buffer {

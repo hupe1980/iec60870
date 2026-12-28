@@ -1,6 +1,8 @@
 //! Local record catalogs addressed by common address, object address and name of file.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -109,22 +111,20 @@ pub struct FileInfo {
 
 /// A catalog of local file-transfer records.
 ///
-/// A record is identified by its common address, IOA and [`FileName`]. List its metadata
-/// with [`directory`](Self::directory) and copy a range into caller-owned storage with [`read`](Self::read).
+/// A record is identified by its common address, IOA and [`FileName`]. List the metadata with
+/// [`directory`](Self::directory); [`open`](Self::open) one to read it.
 ///
 /// ```
 /// use iec60870::{CommonAddress, Ioa};
 /// use iec60870::station::{FileName, FileStore, MemoryFileStore};
 ///
 /// let mut catalog = MemoryFileStore::new();
-/// let ca = CommonAddress(1);
-/// let ioa = Ioa(200);
-/// let name = FileName::EVENTS;
-/// catalog.insert(ca, ioa, name, [1, 2, 3]);
+/// catalog.insert(CommonAddress(1), Ioa(200), FileName::EVENTS, [1, 2, 3]);
 ///
-/// let store: &mut dyn FileStore = &mut catalog;
+/// let mut file = catalog.open(CommonAddress(1), Ioa(200), FileName::EVENTS).unwrap();
 /// let mut buf = [0; 2];
-/// assert_eq!(store.read(ca, ioa, name, 1, &mut buf), Some(2));
+/// assert_eq!(file.length, 3);
+/// assert_eq!(file.content.read_at(1, &mut buf), Some(2));
 /// assert_eq!(buf, [2, 3]);
 /// ```
 pub trait FileStore {
@@ -138,13 +138,42 @@ pub trait FileStore {
     /// extra entry to distinguish a full directory from an oversized directory.
     fn directory_with_limit(&self, common_address: CommonAddress, limit: usize) -> Vec<FileInfo>;
 
-    /// Returns the concrete file name and length of a selected record. Name zero selects
-    /// the lowest available name at the requested address.
-    fn select(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<(FileName, u32)>;
+    /// Opens a record. Name zero selects the lowest available name at the address. The station
+    /// keeps the opened file for one transfer, so later changes to the catalog cannot mix two
+    /// versions of it.
+    fn open(&self, common_address: CommonAddress, ioa: Ioa, name: FileName) -> Option<OpenFile>;
+}
 
-    /// Copies octets of the file from `offset` into `buf`; the count copied (0 at the end), or
-    /// `None` if the file cannot be read.
-    fn read(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, offset: u32, buf: &mut [u8]) -> Option<usize>;
+/// A record opened with [`FileStore::open`].
+pub struct OpenFile {
+    /// Its name; the one found when name zero was asked for.
+    pub name: FileName,
+    /// Its length in octets.
+    pub length: u32,
+    /// Its octets.
+    pub content: Box<dyn FileContent + Send>,
+}
+
+impl fmt::Debug for OpenFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenFile").field("name", &self.name).field("length", &self.length).finish_non_exhaustive()
+    }
+}
+
+/// The octets of one opened record.
+pub trait FileContent {
+    /// Copies octets from `offset` into `buf`; the count copied (0 at the end), or `None` if
+    /// the record can no longer be read as it was when opened.
+    fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Option<usize>;
+}
+
+impl FileContent for Arc<[u8]> {
+    fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Option<usize> {
+        let rest = self.get(usize::try_from(offset).ok()?..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+        buf.get_mut(..n)?.copy_from_slice(rest.get(..n)?);
+        Some(n)
+    }
 }
 
 /// Files held in memory: for tests, simulators, and outstations that build their records in RAM.
@@ -160,8 +189,10 @@ pub trait FileStore {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct MemoryFileStore {
-    files: BTreeMap<(CommonAddress, Ioa, FileName), (Cp56Time2a, Vec<u8>)>,
+    files: BTreeMap<(CommonAddress, Ioa, FileName), Record>,
 }
+
+type Record = (Cp56Time2a, Arc<[u8]>);
 
 impl MemoryFileStore {
     /// An empty store.
@@ -171,27 +202,27 @@ impl MemoryFileStore {
 
     /// Adds or replaces the file at (`common_address`, `ioa`, `name`), its creation time unknown
     /// (the invalid bit set).
-    pub fn insert(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, data: impl Into<Vec<u8>>) -> &mut Self {
+    pub fn insert(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, data: impl Into<Arc<[u8]>>) -> &mut Self {
         self.insert_at(common_address, ioa, name, data, Cp56Time2a::default().with_invalid(true))
     }
 
     /// Adds or replaces the file at (`common_address`, `ioa`, `name`) with its creation time.
-    pub fn insert_at(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, data: impl Into<Vec<u8>>, created: Cp56Time2a) -> &mut Self {
+    pub fn insert_at(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, data: impl Into<Arc<[u8]>>, created: Cp56Time2a) -> &mut Self {
         self.files.insert((common_address, ioa, name), (created, data.into()));
         self
     }
 
     /// Removes the file at (`common_address`, `ioa`, `name`), returning its octets.
-    pub fn remove(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName) -> Option<Vec<u8>> {
+    pub fn remove(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName) -> Option<Arc<[u8]>> {
         self.files.remove(&(common_address, ioa, name)).map(|(_, data)| data)
     }
 }
 
 impl FileStore for MemoryFileStore {
-    fn select(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<(FileName, u32)> {
+    fn open(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<OpenFile> {
         let last = if name.0 == 0 { FileName(u16::MAX) } else { name };
-        let ((_, _, matched), (_, data)) = self.files.range((ca, ioa, name)..=(ca, ioa, last)).next()?;
-        Some((*matched, u32::try_from(data.len()).unwrap_or(u32::MAX)))
+        let ((_, _, name), (_, data)) = self.files.range((ca, ioa, name)..=(ca, ioa, last)).next()?;
+        Some(OpenFile { name: *name, length: u32::try_from(data.len()).unwrap_or(u32::MAX), content: Box::new(Arc::clone(data)) })
     }
 
     fn directory_with_limit(&self, common_address: CommonAddress, limit: usize) -> Vec<FileInfo> {
@@ -206,14 +237,6 @@ impl FileStore for MemoryFileStore {
                 status: FileStatus::default(),
             })
             .collect()
-    }
-
-    fn read(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, offset: u32, buf: &mut [u8]) -> Option<usize> {
-        let (_, data) = self.files.get(&(common_address, ioa, name))?;
-        let rest = data.get(usize::try_from(offset).unwrap_or(usize::MAX)..).unwrap_or_default();
-        let n = rest.len().min(buf.len());
-        buf.get_mut(..n)?.copy_from_slice(rest.get(..n)?);
-        Some(n)
     }
 }
 

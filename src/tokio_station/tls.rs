@@ -1,76 +1,15 @@
-//! [`AsyncClient`] and [`AsyncServer`] over TLS (IEC 62351-3, features `tls` and `tokio`).
+//! [`AsyncClient`] over TLS (IEC 62351-3, features `tls` and `tokio`).
 
-use std::boxed::Box;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::vec::Vec;
+use tokio::net::ToSocketAddrs;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::sync::mpsc;
-
-use super::{AsyncClient, AsyncServer, TaskWriter};
-use crate::cs104::{Cs104Link, Role};
-use crate::server::State;
-use crate::station::{Error, GroupId};
-use crate::tls::{TlsClientConfig, TlsServerConfig};
+use super::AsyncClient;
+use crate::station::Error;
+use crate::tls::TlsClientConfig;
 
 impl AsyncClient {
     /// [`Client::connect_tls`](crate::Client::connect_tls) over Tokio; for other options use
     /// [`ClientBuilder::tls`](crate::ClientBuilder::tls) and `connect_async`.
     pub async fn connect_tls(addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientConfig) -> Result<AsyncClient, Error> {
         crate::Client::builder().tls(server_name, tls.clone()).connect_async(addr).await
-    }
-}
-
-impl AsyncServer {
-    pub(super) fn serve_tls(&self, stream: TcpStream, peer: SocketAddr, tls: &TlsServerConfig) {
-        let _ = stream.set_nodelay(true);
-        let group = self.groups.iter().find(|(_, peers)| peers.contains(&peer.ip())).map_or(GroupId(0), |(g, _)| *g);
-        let Ok(link) = Cs104Link::new(Role::Controlled, self.link) else { return };
-        let (shared, tls, t0) = (Arc::clone(&self.shared), tls.clone(), self.link.t0);
-        tokio::spawn(async move {
-            // A refused handshake was reported to the callback and closed; nothing is attached.
-            let Ok(stream) = tls.accept_async(stream, t0).await else { return };
-            if shared.shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            let (mut read, mut write) = tokio::io::split(stream);
-            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            let id = shared.with(|state, now| {
-                let id = state.station.attach(link, group);
-                state.station.handle_timeout(now);
-                id
-            });
-            tokio::spawn(async move {
-                while let Some(bytes) = rx.recv().await {
-                    if bytes.is_empty() || write.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                // Sends close_notify, then shuts the TCP stream down.
-                let _ = write.shutdown().await;
-            });
-            let abort = Arc::new(std::sync::Mutex::new(None));
-            shared.writers().insert(id, (peer, Box::new(TaskWriter { tx, reader: Arc::clone(&abort) })));
-            let reader_shared = Arc::clone(&shared);
-            let reader = tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match read.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => reader_shared.with(|state, now| {
-                            let State { station, handler, .. } = state;
-                            station.handle_input(id, buf.get(..n).unwrap_or_default(), now, &mut **handler);
-                        }),
-                    }
-                }
-                reader_shared.with(|state, now| state.station.handle_disconnect(id, now));
-            });
-            if let Ok(mut slot) = abort.lock() {
-                *slot = Some(reader.abort_handle());
-            }
-        });
     }
 }

@@ -1,7 +1,9 @@
 +++
-title = "Command-line tools"
-description = "Decode frames, inspect captures and query a simulated or live IEC 104 station."
-weight = 2
+title = "IEC 104 command-line client, decoder and simulator"
+description = "Decode IEC 60870-5-104 and -101 frames, inspect pcap files, simulate an outstation, and read or command a live one from the terminal."
+weight = 3
+[extra]
+nav_title = "Command line"
 +++
 
 ## Install the CLI
@@ -81,7 +83,7 @@ iec60870 pcap session.pcap --summary
 iec60870 --json pcap session.pcapng --port 2404 --port 12404
 ```
 
-The default server port is 2404. Supplying ports replaces the default. Use `--cot`, `--ca` and `--ioa` when the capture uses custom address widths. JSON lines carry `kind` values of `apdu`, `connection` and `capture`. Add `--summary` to omit individual frames. For example, a checked capture with 105 packets reports `0 N(S) gaps, 0 TCP gaps, 0 skipped octets, 0 decode errors`. Capture totals count all packets in the file.
+The default server port is 2404. Supplying ports replaces the default. Use `--cot`, `--ca` and `--ioa` when the capture uses custom address widths. JSON lines carry `kind` values of `apdu`, `connection` and `capture`. Add `--summary` to omit individual frames. Capture totals count all packets in the file.
 
 The outer record’s `t` is elapsed capture time in seconds from the first timestamped packet. Inside decoded objects, `time_text` is the station reading; `--tz ZONE` adds its UTC `time`. A frame is timestamped when enough data becomes available to decode it. Simple packet blocks have no timestamp and appear as `null` in JSON. Retransmissions contribute only fresh bytes. When a gap persists to the queue limit, connection close or end of file, decoding resumes at the next recognizable frame. A missing STARTDT confirmation can indicate that recording began after the session started.
 
@@ -266,7 +268,7 @@ A negative confirmation prints a `refused` step with the cause (`cause` and `cau
 dumpcap -p -i lo0 -f 'tcp port 2404' -a duration:5 -w - | iec60870 --json pcap -
 ```
 
-Dumpcap reports capture statistics and any available kernel drop counts on stderr. The CLI reports TCP gaps, truncated packets and packets discarded at its connection limit. Capture loss can precede the decoder. A zero decoder count alone cannot establish lossless capture. In scripts, enable the shell’s pipeline failure reporting to catch capture permission errors. [Dumpcap manual](https://www.wireshark.org/docs/man-pages/dumpcap.html)
+Dumpcap reports capture statistics and any available kernel drop counts on stderr. The CLI reports TCP gaps, truncated packets and packets discarded at its connection limit. Zero gaps in the CLI do not prove a lossless capture. In scripts, set `pipefail` to catch capture permission errors. [Dumpcap manual](https://www.wireshark.org/docs/man-pages/dumpcap.html)
 
 ## Monitor a serial tap
 

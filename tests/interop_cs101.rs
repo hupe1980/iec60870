@@ -203,7 +203,7 @@ fn our_primary_their_slave(width: AddressWidth, addr: u16) {
     let scaled: Vec<_> = got.iter().filter(|(t, _)| *t == TypeId::M_ME_NB_1).map(|(_, ioa)| *ioa).collect();
     assert_eq!(singles, [100, 101, 102]);
     assert_eq!(scaled, [200, 201, 202]);
-    assert!(events.contains(&Event::Acknowledged { station, class: Class::One, count: 1 }), "the command was confirmed");
+    assert!(events.contains(&Event::Acknowledged { station, class: Class::One }), "the command was confirmed");
     assert!(peer.count("ASDU 45 300 6") == 1, "the slave received the command once: {:?}", peer.lines);
     assert_eq!(link.protocol().stats().unexpected, 0);
 }
@@ -248,7 +248,7 @@ fn balanced_controlled_against_lib60870_master() {
     let events = drive(&mut link, &mut peer, Duration::from_secs(20), |ev, peer| types(ev).len() >= 2 && peer.count("ASDU 1 100") >= 1);
     assert!(events.contains(&Event::Started { station: other }), "our direction was reset: {events:?}");
     assert_eq!(types(&events), [(TypeId::C_SC_NA_1, 300), (TypeId::C_SC_NA_1, 301)]);
-    assert!(events.contains(&Event::Acknowledged { station: other, class: Class::One, count: 1 }));
+    assert!(events.contains(&Event::Acknowledged { station: other, class: Class::One }));
     // lib60870 does not check DIR; that both ends accepted each other's frames shows ours
     // carry DIR = 0 against its DIR = 1, which our receiver does check.
     assert_eq!(link.protocol().stats().echoes, 0);
@@ -265,7 +265,7 @@ fn balanced_controlling_against_lib60870_slave() {
     let got = types(&events);
     assert!(got.contains(&(TypeId::M_SP_NA_1, 100)) && got.contains(&(TypeId::M_SP_NA_1, 101)), "{got:?}");
     assert!(got.contains(&(TypeId::M_ME_NB_1, 200)) && got.contains(&(TypeId::M_ME_NB_1, 201)), "{got:?}");
-    assert!(events.contains(&Event::Acknowledged { station: other, class: Class::One, count: 1 }));
+    assert!(events.contains(&Event::Acknowledged { station: other, class: Class::One }));
     assert!(peer.count("ASDU 45 300 6") == 1);
 }
 

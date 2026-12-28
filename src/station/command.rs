@@ -292,7 +292,8 @@ pub struct CommandRequest {
     pub phase: Phase,
     /// The originator address of the cause of transmission.
     pub originator: u8,
-    /// The test bit of the cause of transmission.
+    /// The test bit of the cause of transmission. The station answers a test itself: only the
+    /// events show one, never a handler.
     pub test: bool,
     /// The time tag, for types 58–64.
     pub time: Option<Cp56Time2a>,
@@ -397,11 +398,11 @@ parameter_from!(Normalized(ParameterNormalized), Scaled(ParameterScaled), Float(
 /// A parameter request the controlled station hands to the [`CommandHandler`].
 ///
 /// ```
-/// use iec60870::station::{CommandHandler, CommandRequest, Decision, ParameterRequest};
+/// use iec60870::station::{CommandHandler, CommandRequest, Decision, ParameterRequest, PointSource};
 ///
 /// struct Limits;
 /// impl CommandHandler for Limits {
-///     fn execute(&mut self, _: &CommandRequest) -> Decision { Decision::Refuse }
+///     fn execute(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Decision { Decision::Refuse }
 ///     fn parameter(&mut self, p: &ParameterRequest) -> Decision {
 ///         println!("parameter for IOA {}: {:?}", p.ioa, p.parameter);
 ///         Decision::Accept
@@ -466,11 +467,12 @@ impl From<bool> for Decision {
 
 /// What the application decides when a controlling station asks the outstation to act.
 ///
-/// Only [`execute`](Self::execute) is required; everything else defaults to accepting (a
-/// select, a clock synchronisation, a reset, a counter interrogation, a parameter). The
-/// station has checked the request before the handler is called — address known, cause
-/// valid, select-before-operate in order — so a handler only says whether the process can do
-/// it. A closure is a handler:
+/// Only [`execute`](Self::execute) is required. A select, a clock synchronisation and a counter
+/// interrogation are accepted by default; a process reset and a parameter, which only the
+/// application can carry out, are refused. The station has checked the request before the
+/// handler is called — address known, cause valid, select-before-operate in order, not a test —
+/// so a handler only says whether the process can do it. `points` are the station's current
+/// values, for interlocking. A closure is a handler:
 ///
 /// ```
 /// use iec60870::station::{CommandHandler, CommandRequest, Decision};
@@ -485,7 +487,7 @@ impl From<bool> for Decision {
 pub trait CommandHandler {
     /// Executes a command (direct, or after its accepted select). Answer
     /// [`Decision::Pending`] for one that completes later.
-    fn execute(&mut self, request: &CommandRequest) -> Decision;
+    fn execute(&mut self, request: &CommandRequest, points: &dyn super::PointSource) -> Decision;
 
     /// Optional monitored-point update in the same common address after a successful execute.
     /// The station applies it before confirming and before processing the next command.
@@ -494,13 +496,14 @@ pub trait CommandHandler {
     /// For an execute answered [`Decision::Pending`] it is asked when the application
     /// terminates the operation successfully, and a failed update turns the termination
     /// negative.
-    fn feedback(&mut self, _request: &CommandRequest, _database: &dyn super::PointSource) -> Option<(Ioa, super::Value)> {
+    fn feedback(&mut self, request: &CommandRequest, points: &dyn super::PointSource) -> Option<(Ioa, super::Value)> {
+        let _ = (request, points);
         None
     }
 
     /// Selects a command point (select-before-operate). Default: accept.
-    fn select(&mut self, request: &CommandRequest) -> Decision {
-        let _ = request;
+    fn select(&mut self, request: &CommandRequest, points: &dyn super::PointSource) -> Decision {
+        let _ = (request, points);
         Decision::Accept
     }
 
@@ -516,10 +519,11 @@ pub trait CommandHandler {
         Decision::Accept
     }
 
-    /// Reset process (QRP 1 general, 2 event buffer). Default: accept.
+    /// Reset process (QRP 1 general, 2 event buffer). Default: refuse. Accepting QRP 2 empties
+    /// every event buffer; carrying out a general reset is the application's.
     fn reset_process(&mut self, common_address: CommonAddress, qualifier: ResetProcess) -> Decision {
         let _ = (common_address, qualifier);
-        Decision::Accept
+        Decision::Refuse
     }
 
     /// Counter interrogation with its freeze/reset qualifier, before the station acts on it.
@@ -529,21 +533,21 @@ pub trait CommandHandler {
         Decision::Accept
     }
 
-    /// Parameter loading or activation. Default: accept.
+    /// Parameter loading or activation. Default: refuse.
     fn parameter(&mut self, request: &ParameterRequest) -> Decision {
         let _ = request;
-        Decision::Accept
+        Decision::Refuse
     }
 }
 
 impl<F: FnMut(&CommandRequest) -> Decision> CommandHandler for F {
-    fn execute(&mut self, request: &CommandRequest) -> Decision {
+    fn execute(&mut self, request: &CommandRequest, _: &dyn super::PointSource) -> Decision {
         self(request)
     }
 }
 
-/// A handler that refuses every command and select (and accepts everything else) — for a
-/// monitor-only outstation.
+/// A handler that refuses whatever would change the process, its counters or parameters — for a
+/// monitor-only outstation. It accepts clock synchronisation and reading counters.
 ///
 /// ```
 /// use iec60870::station::{CommandHandler, RefuseCommands};
@@ -553,12 +557,16 @@ impl<F: FnMut(&CommandRequest) -> Decision> CommandHandler for F {
 pub struct RefuseCommands;
 
 impl CommandHandler for RefuseCommands {
-    fn execute(&mut self, _: &CommandRequest) -> Decision {
+    fn execute(&mut self, _: &CommandRequest, _: &dyn super::PointSource) -> Decision {
         Decision::Refuse
     }
 
-    fn select(&mut self, _: &CommandRequest) -> Decision {
+    fn select(&mut self, _: &CommandRequest, _: &dyn super::PointSource) -> Decision {
         Decision::Refuse
+    }
+
+    fn counter_interrogation(&mut self, _: CommonAddress, qualifier: CounterInterrogation) -> Decision {
+        Decision::from(qualifier.freeze() == CounterInterrogation::READ)
     }
 }
 

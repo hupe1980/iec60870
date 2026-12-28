@@ -48,10 +48,13 @@ impl Transport for SerialTransport {
 /// Opens the serial port at `path` with `baud_rate`, 8 data bits, even parity and one stop
 /// bit — the FT 1.2 character format — and puts `link` on it under a [`BlockingDriver`].
 ///
+/// Fails with `InvalidInput` when the link's response timeout is shorter than a full-length
+/// frame at `baud_rate`; [`Config::for_baud_rate`](super::Config::for_baud_rate) fits it.
+///
 /// ```no_run
 /// use iec60870::cs101::{self, Config, Cs101Link, LinkAddress};
 ///
-/// let link = Cs101Link::primary(&[LinkAddress(1)], Config::default())?;
+/// let link = Cs101Link::primary(&[LinkAddress(1)], Config::for_baud_rate(9600))?;
 /// let mut master = cs101::open_serial("/dev/ttyUSB0", 9600, link)?;
 /// while let Some(event) = master.next_event()? {
 ///     println!("{event:?}");
@@ -59,6 +62,14 @@ impl Transport for SerialTransport {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn open_serial(path: &str, baud_rate: u32, link: Cs101Link) -> io::Result<BlockingDriver<Cs101Link, SerialTransport>> {
+    let frame = super::config::full_frame_time(baud_rate);
+    let timeout = link.config().response_timeout;
+    if timeout < frame {
+        let message = std::format!(
+            "response_timeout {timeout:?} is shorter than a full-length frame at {baud_rate} bit/s ({frame:?}); use Config::for_baud_rate({baud_rate})"
+        );
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
     let port = serialport::new(path, baud_rate)
         .data_bits(serialport::DataBits::Eight)
         .parity(serialport::Parity::Even)

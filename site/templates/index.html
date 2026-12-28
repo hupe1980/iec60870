@@ -1,12 +1,40 @@
 {% extends "base.html" %}
 
+{% block structured_data %}
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareSourceCode",
+      "name": "iec60870",
+      "description": {{ config.description | json_encode | safe }},
+      "url": "{{ config.base_url | safe }}/",
+      "codeRepository": "{{ config.extra.repository }}",
+      "sameAs": ["https://crates.io/crates/iec60870", "https://docs.rs/iec60870"],
+      "programmingLanguage": "Rust",
+      "runtimePlatform": "Rust 1.88+",
+      "license": ["https://opensource.org/license/mit", "https://www.apache.org/licenses/LICENSE-2.0"],
+      "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for item in section.extra.faq %}
+        { "@type": "Question", "name": {{ item.q | json_encode | safe }}, "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} } }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
+    }
+  ]
+}
+{% endblock %}
+
 {% block content %}
 <section class="hero">
   <div class="wrap">
     <div>
       <p class="eyebrow">IEC 60870-5-101 / 104</p>
-      <h1>Telecontrol<br>in Rust.</h1>
-      <p class="lede">Build a client or an outstation for IEC 104 over TCP and IEC 101 over serial. Use the same protocol core on an embedded board or in a Tokio service.</p>
+      <h1>IEC 104<br>in Rust.</h1>
+      <p class="lede">Build SCADA clients and outstations for IEC 60870-5-104 over TCP or TLS and IEC 60870-5-101 over serial. The same core runs in a Tokio service and on an embedded board.</p>
       <div class="cta">
         <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') | safe }}">Run your first station <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href="{{ config.extra.repository }}">View source</a>
@@ -27,9 +55,16 @@
 <section class="wrap handbook">
   <div class="section-title"><h2>Developer guides</h2><a href="{{ get_url(path='@/docs/_index.md') | safe }}">All documentation →</a></div>
   <div class="guides">
-    {% for path in ["docs/getting-started.md", "docs/cli.md", "docs/conformance.md"] %}
+    {% for path in ["docs/getting-started.md", "docs/outstation.md", "docs/cli.md", "docs/tls.md", "docs/file-stores.md", "docs/conformance.md"] %}
       {% set guide = get_page(path=path) %}{% include "guide.html" %}
     {% endfor %}
   </div>
+</section>
+<section class="wrap faq">
+  <div class="section-title"><h2>Questions</h2></div>
+  {% for item in section.extra.faq %}
+  <h3>{{ item.q }}</h3>
+  <p>{{ item.a }}</p>
+  {% endfor %}
 </section>
 {% endblock %}

@@ -89,10 +89,10 @@ impl Handler {
     }
 }
 impl CommandHandler for Handler {
-    fn select(&mut self, r: &CommandRequest) -> Decision {
+    fn select(&mut self, r: &CommandRequest, _: &dyn PointSource) -> Decision {
         self.decision(r)
     }
-    fn execute(&mut self, r: &CommandRequest) -> Decision {
+    fn execute(&mut self, r: &CommandRequest, _: &dyn PointSource) -> Decision {
         self.decision(r)
     }
     fn feedback(&mut self, r: &CommandRequest, db: &dyn PointSource) -> Option<(Ioa, Value)> {
@@ -148,6 +148,14 @@ fn event(out: &mut impl Write, e: &ServerEvent, peer: Option<SocketAddr>, json_o
                 json_output,
                 &record,
                 format_args!("{phase} {} at CA {} IOA {} from {} {decision}", r.command, r.common_address, r.ioa, peer_text(peer)),
+            );
+        }
+        ServerEvent::StaleCommand { request: r } => {
+            return log(
+                out,
+                json_output,
+                &json!({"kind":"stale_command","conn":r.connection.0,"peer":peer,"ca":r.common_address.0,"ioa":r.ioa.0,"command":r.command.to_string(),"time":r.time.map(|t| t.to_string())}),
+                format_args!("stale {} at CA {} IOA {} from {} discarded", r.command, r.common_address, r.ioa, peer_text(peer)),
             );
         }
         ServerEvent::Started(id) => (id, "started"),

@@ -1,25 +1,10 @@
 //! `Cs101Link` as a [`StationLink`]: the stations run over 101 unchanged.
 
 use crate::driver::Output;
-use crate::station::{self, LinkClosed, LinkError, LinkEvent, StationLink};
+use crate::station::{Class, LinkClosed, LinkError, LinkEvent, StationLink};
 use crate::time::Instant;
 
-use super::config::Class;
 use super::link::{Cs101Link, Event, SubmitError};
-
-const fn class(c: station::Class) -> Class {
-    match c {
-        station::Class::One => Class::One,
-        station::Class::Two => Class::Two,
-    }
-}
-
-const fn station_class(c: Class) -> station::Class {
-    match c {
-        Class::One => station::Class::One,
-        Class::Two => station::Class::Two,
-    }
-}
 
 const fn submit_error(e: SubmitError) -> LinkError {
     match e {
@@ -63,8 +48,8 @@ impl StationLink for Cs101Link {
                 Event::Started { .. } => LinkEvent::Started,
                 Event::Stopped { .. } => LinkEvent::Stopped,
                 Event::Asdu { asdu, .. } => LinkEvent::Asdu(asdu),
-                Event::Acknowledged { class, count, .. } => LinkEvent::Acknowledged { class: Some(station_class(class)), count },
-                Event::Unconfirmed { class, .. } => LinkEvent::Unconfirmed { class: Some(station_class(class)) },
+                Event::Acknowledged { class, .. } => LinkEvent::Acknowledged { class: Some(class), count: 1 },
+                Event::Unconfirmed { class, .. } => LinkEvent::Unconfirmed { class: Some(class) },
                 Event::Closed(reason) => LinkEvent::Closed(LinkClosed::new(reason)),
             }),
         })
@@ -81,12 +66,16 @@ impl StationLink for Cs101Link {
         }
     }
 
-    fn can_send(&self, c: station::Class) -> bool {
-        Cs101Link::can_send(self, class(c))
+    fn can_send(&self, c: Class) -> bool {
+        Cs101Link::can_send(self, c)
     }
 
-    fn submit(&mut self, asdu: &[u8], c: station::Class, now: Instant) -> Result<(), LinkError> {
-        Cs101Link::submit(self, asdu, class(c), now).map_err(submit_error)
+    fn submit(&mut self, asdu: &[u8], c: Class, now: Instant) -> Result<(), LinkError> {
+        Cs101Link::submit(self, asdu, c, now).map_err(submit_error)
+    }
+
+    fn withdraw(&mut self, asdu: &[u8]) -> bool {
+        Cs101Link::withdraw(self, asdu)
     }
 
     fn start(&mut self, now: Instant) -> Result<(), LinkError> {

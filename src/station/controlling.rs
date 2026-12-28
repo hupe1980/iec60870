@@ -103,7 +103,8 @@ pub struct ClientConfig {
     pub originator: u8,
     /// How long an activation confirmation may take (default 15 s).
     pub confirmation_timeout: Duration,
-    /// How long, after the confirmation, the termination may take (default 60 s).
+    /// How long, after the confirmation, the termination may take (default 60 s). Every reply to
+    /// an interrogation starts it again.
     pub termination_timeout: Duration,
     /// Whether commands are complete only on their activation termination (default true).
     pub command_termination: bool,
@@ -275,6 +276,18 @@ struct Pending {
     awaiting: Awaiting,
     deadline: Instant,
     time: Option<Cp56Time2a>,
+    /// The ASDU last sent for it: its answers mirror the object.
+    sent: Vec<u8>,
+}
+
+/// A command that failed after it was sent. Its answer may still come, and would pass for the
+/// answer to an identical command.
+#[derive(Clone, Copy, Debug)]
+struct Late {
+    type_id: TypeId,
+    ca: CommonAddress,
+    ioa: Ioa,
+    until: Instant,
 }
 
 /// The controlling station (master) of IEC 60870-5-101/104, without I/O.
@@ -284,6 +297,11 @@ struct Pending {
 /// next to every monitored value as a typed [`Event::Point`]. A request that is not confirmed
 /// or terminated in time fails with [`Error::Timeout`] naming what was awaited; a negative
 /// confirmation fails it with [`Error::Negative`] carrying the cause of transmission received.
+///
+/// An answer counts only if it mirrors the request: type, addresses, value with its select bit
+/// and qualifier, originator and test bit. Anything else comes out as [`Event::Asdu`]. After a
+/// command timed out, the same type and address is [`Error::Busy`] until its late answer arrives
+/// or another confirmation timeout has passed.
 ///
 /// It is a [`Protocol`], so `BlockingDriver` and
 /// `TokioDriver` run it; `Client` wraps that.
@@ -306,7 +324,10 @@ pub struct ControllingStation<L> {
     config: ClientConfig,
     clock: Box<dyn Clock + Send>,
     pending: Vec<Pending>,
-    outgoing: VecDeque<Vec<u8>>,
+    late: Vec<Late>,
+    /// ASDUs the link had no room for, with the request they belong to.
+    outgoing: VecDeque<(Option<RequestId>, Vec<u8>)>,
+    dropped_asdus: u64,
     out: VecDeque<Output<Event>>,
     link_deadline: Option<Instant>,
     deadline_dirty: bool,
@@ -331,7 +352,9 @@ impl<L: StationLink> ControllingStation<L> {
             config,
             clock: Box::new(clock),
             pending: Vec::new(),
+            late: Vec::new(),
             outgoing: VecDeque::new(),
+            dropped_asdus: 0,
             out: VecDeque::new(),
             link_deadline: None,
             deadline_dirty: false,
@@ -363,6 +386,11 @@ impl<L: StationLink> ControllingStation<L> {
         self.pending.iter().any(|p| p.id == id)
     }
 
+    /// ASDUs received and dropped because they did not decode.
+    pub fn dropped_asdus(&self) -> u64 {
+        self.dropped_asdus
+    }
+
     /// Starts data transfer; [`Event::Started`] follows.
     pub fn start(&mut self, now: Instant) -> Result<(), Error> {
         self.touch(now);
@@ -381,6 +409,7 @@ impl<L: StationLink> ControllingStation<L> {
 
     /// Station interrogation ([`Interrogation::STATION`]) or group interrogation
     /// ([`Interrogation::group`]): ACTCON, the points, ACTTERM → [`Event::InterrogationComplete`].
+    /// To the broadcast address, it completes with the first station's termination.
     pub fn interrogate(&mut self, ca: CommonAddress, qoi: Interrogation, now: Instant) -> Result<RequestId, Error> {
         let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), InformationObject::new(Ioa(0), qoi));
         self.request(&asdu, Kind::Interrogation(qoi), None, now)
@@ -446,7 +475,7 @@ impl<L: StationLink> ControllingStation<L> {
         let call = crate::types::CallSelect { name: d.name.0, section: 0, qualifier: 3 };
         let message = Asdu::new(p.ca, self.cot(Cause::FILE_TRANSFER), InformationObject::new(p.ioa, call));
         if let Ok(bytes) = message.to_vec(&self.config.profile) {
-            self.submit(bytes);
+            self.submit(None, bytes);
         }
     }
 
@@ -539,7 +568,7 @@ impl<L: StationLink> ControllingStation<L> {
             return Err(Error::NotStarted);
         }
         let bytes = asdu.to_vec(&self.config.profile)?;
-        self.submit(bytes);
+        self.submit(None, bytes);
         self.pump();
         Ok(())
     }
@@ -561,7 +590,10 @@ impl<L: StationLink> ControllingStation<L> {
         let type_id = asdu.type_id();
         let ca = asdu.common_address;
         let ioa = asdu.objects.ioa(0).unwrap_or_default();
-        if self.pending.iter().any(|p| p.type_id == type_id && p.ca == ca && p.ioa == ioa) {
+        self.late.retain(|l| l.until > now);
+        if self.pending.iter().any(|p| p.type_id == type_id && p.ca == ca && p.ioa == ioa)
+            || self.late.iter().any(|l| l.type_id == type_id && l.ca == ca && l.ioa == ioa)
+        {
             return Err(Error::Busy);
         }
         let bytes = asdu.to_vec(&self.config.profile)?;
@@ -586,29 +618,45 @@ impl<L: StationLink> ControllingStation<L> {
             awaiting,
             deadline: now + self.config.confirmation_timeout,
             time,
+            sent: bytes.clone(),
         });
-        self.submit(bytes);
+        self.submit(Some(id), bytes);
         self.pump();
         Ok(id)
     }
 
-    fn submit(&mut self, bytes: Vec<u8>) {
-        if self.outgoing.is_empty() {
-            if self.link.submit(&bytes, Class::One, self.now) == Err(LinkError::Busy) {
-                self.outgoing.push_back(bytes);
-            }
-        } else {
-            self.outgoing.push_back(bytes);
-        }
+    fn submit(&mut self, id: Option<RequestId>, bytes: Vec<u8>) {
+        self.outgoing.push_back((id, bytes));
+        self.flush_outgoing();
     }
 
     fn flush_outgoing(&mut self) {
-        while let Some(bytes) = self.outgoing.front() {
-            if self.link.submit(bytes, Class::One, self.now) == Err(LinkError::Busy) {
-                return;
-            }
-            self.outgoing.pop_front();
+        while let Some((_, bytes)) = self.outgoing.front() {
+            match self.link.submit(bytes, Class::One, self.now) {
+                Err(LinkError::Busy | LinkError::NotStarted) => return,
+                Ok(()) | Err(LinkError::Closed | LinkError::Rejected) => self.outgoing.pop_front(),
+            };
         }
+    }
+
+    /// Takes back what request `index` has not transmitted yet; true if nothing of its last
+    /// ASDU left the station.
+    fn withdraw(&mut self, index: usize) -> bool {
+        let Some(p) = self.pending.get(index) else { return false };
+        let waiting = self.outgoing.len();
+        self.outgoing.retain(|(id, _)| *id != Some(p.id));
+        self.outgoing.len() < waiting || self.link.withdraw(&p.sent)
+    }
+
+    /// Fails request `index`, whose time is up.
+    fn time_out(&mut self, index: usize) {
+        let unsent = self.withdraw(index);
+        let Some(p) = self.pending.get(index) else { return };
+        let awaiting = if unsent { Awaiting::Transmission } else { p.awaiting };
+        if !unsent && matches!(p.kind, Kind::Command { .. }) {
+            self.late.push(Late { type_id: p.type_id, ca: p.ca, ioa: p.ioa, until: self.now + self.config.confirmation_timeout });
+        }
+        self.finish(index, Progress::Failed(Error::Timeout(awaiting)));
     }
 
     fn pump(&mut self) {
@@ -623,7 +671,10 @@ impl<L: StationLink> ControllingStation<L> {
 
     fn on_link_event(&mut self, event: LinkEvent) {
         match event {
-            LinkEvent::Started => self.emit(Event::Started),
+            LinkEvent::Started => {
+                self.emit(Event::Started);
+                self.flush_outgoing();
+            }
             LinkEvent::Stopped => self.emit(Event::Stopped),
             LinkEvent::Acknowledged { .. } => self.flush_outgoing(),
             // The request may not have arrived; its timeout decides.
@@ -631,6 +682,7 @@ impl<L: StationLink> ControllingStation<L> {
             LinkEvent::Asdu(bytes) => self.on_asdu(&bytes),
             LinkEvent::Closed(reason) => {
                 self.outgoing.clear();
+                self.late.clear();
                 for p in core::mem::take(&mut self.pending) {
                     self.progress(p.id, Progress::Failed(Error::Disconnected(reason.clone())));
                 }
@@ -735,7 +787,7 @@ impl<L: StationLink> ControllingStation<L> {
             Step::Ack(a) | Step::Done(a) | Step::FailedChecksum(a, _) => Asdu::new(ca, asdu.cot, InformationObject::new(ioa, a)),
         };
         match reply.to_vec(&self.config.profile) {
-            Ok(bytes) => self.submit(bytes),
+            Ok(bytes) => self.submit(None, bytes),
             Err(e) => return self.finish(i, Progress::Failed(e.into())),
         }
         if let Some(event) = event {
@@ -776,13 +828,38 @@ impl<L: StationLink> ControllingStation<L> {
         p.deadline = self.now + self.config.confirmation_timeout;
         self.download_needs_sync = false;
         match select.to_vec(&self.config.profile) {
-            Ok(bytes) => self.submit(bytes),
+            Ok(bytes) => {
+                p.sent.clone_from(&bytes);
+                let id = p.id;
+                self.submit(Some(id), bytes);
+            }
             Err(e) => self.finish(i, Progress::Failed(e.into())),
         }
     }
 
+    fn on_points(&mut self, ca: CommonAddress, cause: Cause, points: Vec<Point>) {
+        let broadcast = self.config.profile.ca.max();
+        let matches_ca = |p: &Pending| p.ca == ca || p.ca.0 == broadcast;
+        let until = self.now + self.config.termination_timeout;
+        for p in self.pending.iter_mut().filter(|p| matches_ca(p) && p.awaiting == Awaiting::Termination && p.kind.collects(cause)) {
+            p.deadline = until;
+        }
+        let first = points.first().map(|p| p.ioa);
+        for point in points {
+            self.emit(Event::Point(point));
+        }
+        if cause == Cause::REQUEST
+            && let Some(i) = self.pending.iter().position(|p| p.kind == Kind::Read && matches_ca(p) && Some(p.ioa) == first)
+        {
+            self.finish(i, Progress::Completed);
+        }
+    }
+
     fn on_asdu(&mut self, bytes: &[u8]) {
-        let Ok(asdu) = Asdu::decode(bytes, &self.config.profile) else { return };
+        let Ok(asdu) = Asdu::decode(bytes, &self.config.profile) else {
+            self.dropped_asdus = self.dropped_asdus.saturating_add(1);
+            return;
+        };
         let ca = asdu.common_address;
         #[cfg(feature = "file-transfer")]
         if (120..=125).contains(&asdu.type_id().0)
@@ -802,16 +879,7 @@ impl<L: StationLink> ControllingStation<L> {
         let broadcast = self.config.profile.ca.max();
         let matches_ca = |p: &Pending| p.ca == ca || p.ca.0 == broadcast;
         if let Some(points) = Point::from_asdu(&asdu) {
-            let first = points.first().map(|p| p.ioa);
-            for point in points {
-                self.emit(Event::Point(point));
-            }
-            if asdu.cot.cause == Cause::REQUEST
-                && let Some(i) = self.pending.iter().position(|p| p.kind == Kind::Read && matches_ca(p) && Some(p.ioa) == first)
-            {
-                self.finish(i, Progress::Completed);
-            }
-            return;
+            return self.on_points(ca, asdu.cot.cause, points);
         }
         if let Objects::EndOfInitialization(objects) = &asdu.objects {
             for o in objects {
@@ -821,50 +889,56 @@ impl<L: StationLink> ControllingStation<L> {
         }
         let type_id = asdu.type_id();
         let ioa = asdu.objects.ioa(0).unwrap_or_default();
-        let Some(i) = self.pending.iter().position(|p| p.type_id == type_id && matches_ca(p) && p.ioa == ioa) else {
+        let cot = asdu.cot;
+        let refused = cot.negative || matches!(cot.cause.value(), 44..=47);
+        let ours = !cot.test && (self.config.profile.cot.octets() == 1 || cot.originator == self.config.originator);
+        let object = mirrored(bytes, type_id, &self.config.profile);
+        let answered = |p: &Pending| p.type_id == type_id && matches_ca(p) && p.ioa == ioa && mirrored(&p.sent, type_id, &self.config.profile) == object;
+        let Some(i) = self.pending.iter().position(answered).filter(|_| ours) else {
+            let last = refused || cot.cause == Cause::ACTIVATION_TERMINATION || !self.config.command_termination;
+            self.late.retain(|l| !(last && l.type_id == type_id && l.ca == ca && l.ioa == ioa));
             return self.emit(Event::Asdu(asdu));
         };
         let Some(&Pending { id, ca, ioa, kind, time, awaiting, .. }) = self.pending.get(i) else { return };
-        let cot = asdu.cot;
         #[cfg(feature = "file-transfer")]
         if let Kind::DownloadSync { target, counter } = kind {
             return self.on_download_sync(i, asdu, target, counter);
         }
-        let unknown = matches!(cot.cause.value(), 44..=47);
-        if cot.negative || unknown {
+        if refused {
             return self.finish(i, Progress::Failed(Error::Negative { cot }));
         }
         match (cot.cause, kind) {
-            (Cause::ACTIVATION_CON | Cause::DEACTIVATION_CON, Kind::Command { command, selecting: true }) => {
-                let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), command_objects(ioa, command, time));
-                if let Ok(bytes) = asdu.to_vec(&self.config.profile) {
-                    self.submit(bytes);
-                }
+            (Cause::ACTIVATION_CON, Kind::Command { command, selecting: true }) => {
+                let execute = Asdu::new(ca, self.cot(Cause::ACTIVATION), command_objects(ioa, command, time));
+                let bytes = match execute.to_vec(&self.config.profile) {
+                    Ok(bytes) => bytes,
+                    Err(e) => return self.finish(i, Progress::Failed(e.into())),
+                };
                 if let Some(q) = self.pending.get_mut(i) {
                     q.kind = Kind::Command { command, selecting: false };
                     q.deadline = self.now + self.config.confirmation_timeout;
+                    q.sent.clone_from(&bytes);
                 }
+                self.submit(Some(id), bytes);
                 self.progress(id, Progress::Selected);
             }
-            (Cause::ACTIVATION_CON | Cause::DEACTIVATION_CON, kind) => {
+            (Cause::ACTIVATION_CON, kind) if awaiting == Awaiting::Confirmation => {
                 let terminates = match kind {
                     Kind::Interrogation(_) | Kind::Counter(_) => true,
                     Kind::Command { .. } => self.config.command_termination,
-                    #[cfg(feature = "file-transfer")]
-                    Kind::Directory | Kind::DownloadSync { .. } => false,
-                    Kind::Read | Kind::Other => false,
+                    _ => false,
                 };
-                if terminates && awaiting == Awaiting::Confirmation {
+                if terminates {
                     if let Some(q) = self.pending.get_mut(i) {
                         q.awaiting = Awaiting::Termination;
                         q.deadline = self.now + self.config.termination_timeout;
                     }
                     self.progress(id, Progress::Confirmed);
-                } else if !terminates {
+                } else {
                     self.finish(i, Progress::Completed);
                 }
             }
-            (Cause::ACTIVATION_TERMINATION, kind) => {
+            (Cause::ACTIVATION_TERMINATION, kind) if awaiting == Awaiting::Termination => {
                 match kind {
                     Kind::Interrogation(qualifier) => self.emit(Event::InterrogationComplete { common_address: ca, qualifier }),
                     Kind::Counter(qualifier) => self.emit(Event::CounterInterrogationComplete { common_address: ca, qualifier }),
@@ -879,6 +953,25 @@ impl<L: StationLink> ControllingStation<L> {
     fn next_deadline(&self) -> Option<Instant> {
         self.pending.iter().map(|p| p.deadline).chain(self.link_deadline).min()
     }
+}
+
+impl Kind {
+    /// Whether points with this cause answer it.
+    fn collects(&self, cause: Cause) -> bool {
+        match self {
+            Kind::Interrogation(_) => (20..=36).contains(&cause.value()),
+            Kind::Counter(_) => (37..=41).contains(&cause.value()),
+            _ => false,
+        }
+    }
+}
+
+/// The object of a request or its answer without the time tag, which a station may replace by
+/// its own.
+fn mirrored<'a>(asdu: &'a [u8], type_id: TypeId, profile: &Profile) -> &'a [u8] {
+    let object = asdu.get(profile.header_len()..).unwrap_or_default();
+    let tag = if matches!(type_id.0, 58..=64 | 103 | 107) { 7 } else { 0 };
+    object.get(..object.len().saturating_sub(tag)).unwrap_or_default()
 }
 
 /// The objects of a command ASDU.
@@ -925,10 +1018,9 @@ impl<L: StationLink> Protocol for ControllingStation<L> {
         self.link.handle_timeout(now);
         self.pump();
         while let Some(i) = self.pending.iter().position(|p| p.deadline <= now) {
-            let awaiting = self.pending.get(i).map_or(Awaiting::Confirmation, |p| p.awaiting);
             #[cfg(feature = "file-transfer")]
             self.deactivate_download(i);
-            self.finish(i, Progress::Failed(Error::Timeout(awaiting)));
+            self.time_out(i);
         }
         #[cfg(feature = "file-transfer")]
         self.pump();

@@ -322,3 +322,82 @@ async fn shutdown_during_a_wait_ends_at_once() {
     session.shutdown();
     assert!(timeout(Duration::from_secs(1), events.next()).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn the_task_that_reads_the_events_may_await_a_request() {
+    let mut db = Database::new();
+    for ioa in 0..2000 {
+        db.insert(CA, Ioa(ioa), f32::from(u16::try_from(ioa).unwrap()));
+    }
+    let server = AsyncServer::bind("127.0.0.1:0", db).await.unwrap();
+    let (addr, handle) = (server.local_addr(), server.handle());
+    tokio::spawn(server.run(RefuseCommands));
+    let (session, mut events) = Session::builder(addr).event_capacity(32).spawn();
+    until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
+    timeout(Duration::from_secs(20), session.interrogate(CA)).await.expect("no lock-up").unwrap();
+    let round = until(&mut events, complete).await;
+    assert_eq!(points(&round), 2000, "every point is still delivered");
+    // Beyond the overdraft the request gives up instead of locking up; no event is lost.
+    let (small, mut events) = Session::builder(addr).event_capacity(1).spawn();
+    until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
+    assert!(matches!(small.interrogate(CA).await, Err(Error::Timeout(_))));
+    assert!(matches!(small.read(CA, Ioa(1)).await, Err(Error::Busy)));
+    assert_eq!(points(&until(&mut events, complete).await), 2000);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn a_request_whose_caller_gave_up_is_not_sent() {
+    let (addr, handle) = outstation("127.0.0.1:0").await;
+    let (session, mut events) = Session::builder(addr).spawn();
+    until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
+    {
+        // Polled once, so it is queued, then dropped before the session task runs.
+        let command = session.command(CA, Ioa(5001), Command::single(true));
+        tokio::pin!(command);
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(command.as_mut().poll(cx).is_pending())).await);
+    }
+    session.read(CA, Ioa(100)).await.unwrap(); // queued behind it
+    while let Some(e) = handle.next_event(Duration::from_millis(50)).await {
+        assert!(!matches!(e, ServerEvent::CommandDecision { .. }), "{e:?}");
+    }
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn an_outstation_that_reinitialises_is_interrogated_again() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_session, mut events) = Session::builder(listener.local_addr().unwrap()).interrogate(CA).spawn();
+    let (mut s, _) = listener.accept().await.unwrap();
+    assert_eq!(frame(&mut s).await.unwrap(), STARTDT_ACT);
+    s.write_all(&STARTDT_CON).await.unwrap();
+    let answer = |n: u8, asdu: &Asdu| {
+        let body = asdu.to_vec(&Profile::IEC104).unwrap();
+        let mut f = vec![0x68, u8::try_from(body.len()).unwrap() + 4, n << 1, 0, 2, 0];
+        f.extend(body);
+        f
+    };
+    let gi = |cot| Asdu::new(CA, cot, InformationObject::new(Ioa(0), Interrogation::STATION));
+    assert_eq!(frame(&mut s).await.unwrap()[6], 100, "the interrogation on start");
+    s.write_all(&answer(0, &gi(Cot::ACTIVATION_CON))).await.unwrap();
+    s.write_all(&answer(1, &gi(Cot::ACTIVATION_TERMINATION))).await.unwrap();
+    until(&mut events, complete).await;
+    let restarted = Asdu::new(CA, Cot::new(Cause::INITIALIZED), InformationObject::new(Ioa(0), EndOfInitialization::LOCAL_POWER_ON));
+    s.write_all(&answer(2, &restarted)).await.unwrap();
+    assert_eq!(frame(&mut s).await.unwrap()[6], 100, "and again after the restart");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_offers_every_procedure() {
+    let (addr, handle) = outstation("127.0.0.1:0").await;
+    let (session, mut events) = Session::builder(addr).spawn();
+    until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
+    session.test_command(CA).await.unwrap();
+    assert!(matches!(session.reset_process(CA, ResetProcess::GENERAL).await, Err(Error::Negative { .. })), "refused unless implemented");
+    let threshold = ParameterFloat { value: 0.5, qualifier: ParameterQualifier::THRESHOLD };
+    assert!(matches!(session.parameter(CA, Ioa(200), threshold).await, Err(Error::Negative { .. })));
+    #[cfg(feature = "file-transfer")]
+    assert!(session.files(CA).await.is_err(), "no file store");
+    handle.shutdown();
+}

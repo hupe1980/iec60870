@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("execute without a select:");
     match client.command(ca, Ioa(5000), Command::double(DoublePointValue::Off))?.wait() {
-        Err(iec60870::Error::Negative { cot }) => println!("  refused by the outstation: {cot}"),
+        Err(Error::Negative { cot }) => println!("  refused by the outstation: {cot}"),
         other => println!("  unexpected: {other:?}"),
     }
     server.shutdown();

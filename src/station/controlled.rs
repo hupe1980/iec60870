@@ -61,6 +61,11 @@ impl fmt::Display for GroupId {
 /// ```
 pub const MAX_PENDING_COMMANDS: usize = 16;
 
+/// The confirmations and single answers one connection may leave unsent. A peer that keeps
+/// asking without acknowledging is disconnected; interrogation replies do not count, as each
+/// common address has at most one of each kind under way.
+const MAX_REPLIES: usize = 1024;
+
 /// How many abandoned operations a station remembers, to answer a late termination with
 /// [`TerminateError::Abandoned`].
 const ABANDONED_MEMORY: usize = 64;
@@ -86,6 +91,10 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     /// How long an accepted select waits for its execute (default 10 s).
     pub select_timeout: Duration,
+    /// How far the time tag of a command (types 58–64) may lie from the station's time, either
+    /// way (default `None`: not checked). A command outside it, or whose tag or station time is
+    /// invalid, is discarded without an answer and reported as [`ServerEvent::StaleCommand`].
+    pub max_command_age: Option<Duration>,
     /// The period of cyclic transmission, COT 1 (default 60 s; only points marked cyclic).
     pub cyclic_period: Duration,
     /// The period of the background scan, COT 2 (default off).
@@ -103,6 +112,7 @@ impl Default for ServerConfig {
             files: super::FileConfig::default(),
             event_capacity: 1024,
             select_timeout: Duration::from_secs(10),
+            max_command_age: None,
             cyclic_period: Duration::from_secs(60),
             background_period: None,
             end_of_initialization: Some(EndOfInitialization::LOCAL_POWER_ON),
@@ -138,6 +148,12 @@ pub enum ServerEvent {
         cancellation: bool,
         /// The decision returned to the controlling station.
         decision: Decision,
+    },
+    /// A time-tagged command outside [`ServerConfig::max_command_age`] was discarded: the handler
+    /// was not asked and nothing was answered.
+    StaleCommand {
+        /// The request.
+        request: CommandRequest,
     },
     /// The connection of a [pending](Decision::Pending) execute closed before the application
     /// terminated it: no termination was sent, and terminating it now fails with
@@ -269,21 +285,26 @@ enum InFlight {
 #[derive(Debug)]
 struct Reply {
     bytes: Vec<u8>,
+    /// Part of an interrogation or directory, not a single answer.
+    bulk: bool,
     /// The interrogation this reply terminates.
-    terminates: Option<CommonAddress>,
+    terminates: Option<(TypeId, CommonAddress)>,
 }
 
 #[derive(Debug)]
 struct Connection<L> {
     #[cfg(feature = "file-transfer")]
     transfer: Option<serve_files::Transfer>,
+    /// The file `transfer` reads.
+    #[cfg(feature = "file-transfer")]
+    file: Option<super::OpenFile>,
     id: ConnectionId,
     link: L,
     group: usize,
     /// Confirmations and interrogation replies (class 1), before events.
     replies: VecDeque<Reply>,
     /// Cyclic and background data (class 2), after events.
-    cyclic: VecDeque<Vec<u8>>,
+    cyclic: VecDeque<(Cause, Vec<u8>)>,
     in_flight: VecDeque<(Class, InFlight)>,
     deadline: Option<Instant>,
     closed: bool,
@@ -303,6 +324,7 @@ struct Selection {
     type_id: TypeId,
     originator: u8,
     command: Command,
+    test: bool,
     deadline: Instant,
 }
 
@@ -310,7 +332,8 @@ struct Selection {
 ///
 /// It owns the [`PointSource`], answers interrogations from it, buffers spontaneous events per
 /// redundancy group until the master acknowledges them, enforces select-before-operate, and
-/// asks the application's [`CommandHandler`] only about requests it has checked. Connections
+/// asks the application's [`CommandHandler`] only about requests it has checked. A request with
+/// the test bit is answered as if it had been accepted and changes nothing. Connections
 /// are links ([`StationLink`]) attached with [`attach`](Self::attach); feed each its octets
 /// with [`handle_input`](Self::handle_input) and drain [`poll_output`](Self::poll_output).
 ///
@@ -487,6 +510,8 @@ impl<L: StationLink> ControlledStation<L> {
         self.connections.push(Connection {
             #[cfg(feature = "file-transfer")]
             transfer: None,
+            #[cfg(feature = "file-transfer")]
+            file: None,
             id,
             link,
             group,
@@ -757,6 +782,11 @@ impl<L: StationLink> ControlledStation<L> {
                 {
                     grp.started = None;
                 }
+                self.selections.retain(|_, s| s.connection != id);
+                if let Some(c) = self.connections.get_mut(i) {
+                    c.replies.clear();
+                    c.cyclic.clear();
+                }
                 self.out.push_back(Output::Event(ServerEvent::Stopped(id)));
             }
             LinkEvent::Asdu(bytes) => {
@@ -874,7 +904,7 @@ impl<L: StationLink> ControlledStation<L> {
                 return any;
             }
             let Some(c) = self.connections.get_mut(i) else { return any };
-            if let Some(bytes) = c.cyclic.front() {
+            if let Some((_, bytes)) = c.cyclic.front() {
                 if c.link.submit(bytes, Class::Two, now).is_err() {
                     return any;
                 }
@@ -950,8 +980,9 @@ impl<L: StationLink> ControlledStation<L> {
             let points: Vec<(Ioa, Value)> = self.database.points(ca).filter(|(_, p)| select(p)).map(|(ioa, p)| (ioa, p.value)).collect();
             asdus.extend(self.encode_points(ca, Cot::new(cause), &points));
         }
-        for c in self.connections.iter_mut().filter(|c| c.link.is_started()) {
-            c.cyclic.extend(asdus.iter().cloned());
+        // A line too slow for the period skips scans instead of queuing them.
+        for c in self.connections.iter_mut().filter(|c| c.link.is_started() && c.cyclic.iter().all(|(queued, _)| *queued != cause)) {
+            c.cyclic.extend(asdus.iter().map(|bytes| (cause, bytes.clone())));
         }
     }
 
@@ -979,20 +1010,34 @@ impl<L: StationLink> ControlledStation<L> {
     }
 
     fn reply(&mut self, i: usize, asdu: &Asdu) {
-        self.reply_tagged(i, asdu, None);
-    }
-
-    fn reply_tagged(&mut self, i: usize, asdu: &Asdu, terminates: Option<CommonAddress>) {
         if let Ok(bytes) = asdu.to_vec(&self.config.profile)
             && let Some(c) = self.connections.get_mut(i)
         {
-            c.replies.push_back(Reply { bytes, terminates });
+            c.replies.push_back(Reply { bytes, bulk: false, terminates: None });
         }
+    }
+
+    /// The data and the termination of the confirmed interrogation `asdu`.
+    fn reply_interrogation(&mut self, i: usize, asdu: &Asdu, data: Vec<Vec<u8>>) {
+        let mut termination = asdu.clone();
+        termination.cot = Cot { cause: Cause::ACTIVATION_TERMINATION, negative: false, ..asdu.cot };
+        self.reply_bytes(i, data);
+        if let Ok(bytes) = termination.to_vec(&self.config.profile)
+            && let Some(c) = self.connections.get_mut(i)
+        {
+            c.replies.push_back(Reply { bytes, bulk: true, terminates: Some((asdu.type_id(), asdu.common_address)) });
+        }
+    }
+
+    /// Whether an interrogation of this type and common address is still being answered.
+    fn interrogating(&self, i: usize, asdu: &Asdu) -> bool {
+        let key = Some((asdu.type_id(), asdu.common_address));
+        self.connections.get(i).is_some_and(|c| c.replies.iter().any(|r| r.terminates == key))
     }
 
     fn reply_bytes(&mut self, i: usize, replies: Vec<Vec<u8>>) {
         if let Some(c) = self.connections.get_mut(i) {
-            c.replies.extend(replies.into_iter().map(|bytes| Reply { bytes, terminates: None }));
+            c.replies.extend(replies.into_iter().map(|bytes| Reply { bytes, bulk: true, terminates: None }));
         }
     }
 
@@ -1004,6 +1049,12 @@ impl<L: StationLink> ControlledStation<L> {
     }
 
     fn on_asdu(&mut self, i: usize, bytes: &[u8], handler: &mut dyn CommandHandler) {
+        if let Some(c) = self.connections.get_mut(i)
+            && c.replies.len() >= MAX_REPLIES
+            && c.replies.iter().filter(|r| !r.bulk).count() >= MAX_REPLIES
+        {
+            return c.link.close();
+        }
         let Ok(asdu) = Asdu::decode(bytes, &self.config.profile) else {
             self.dropped_asdus = self.dropped_asdus.saturating_add(1);
             return;
@@ -1043,6 +1094,7 @@ impl<L: StationLink> ControlledStation<L> {
                 return self.mirror(i, &asdu, Cause::REQUEST, true);
             }
             let mut remaining = files.len();
+            let mut listing = Vec::new();
             for chunk in files.chunks(per_frame) {
                 let entries: Vec<_> = chunk
                     .iter()
@@ -1052,9 +1104,9 @@ impl<L: StationLink> ControlledStation<L> {
                         InformationObject::new(f.ioa, crate::types::DirectoryEntry { name: f.name.0, length: f.length, status }).at(f.created)
                     })
                     .collect();
-                self.reply(i, &Asdu::new(ca, asdu.cot, entries));
+                listing.extend(Asdu::new(ca, asdu.cot, entries).to_vec(&profile));
             }
-            return;
+            return self.reply_bytes(i, listing);
         }
         let handled = matches!(type_id.0, 45..=51 | 58..=64 | 100..=107 | 110..=113) && !matches!(asdu.objects, Objects::Raw(_));
         if !handled {
@@ -1107,10 +1159,9 @@ impl<L: StationLink> ControlledStation<L> {
             return self.mirror(i, asdu, Cause::ACTIVATION_CON, true);
         }
         for ca in self.targets(asdu.common_address) {
-            let busy = self.connections.get(i).is_some_and(|c| c.replies.iter().any(|r| r.terminates == Some(ca)));
             let mut confirmation = asdu.clone();
             confirmation.common_address = ca;
-            if busy {
+            if self.interrogating(i, &confirmation) {
                 self.mirror(i, &confirmation, Cause::ACTIVATION_CON, true);
                 continue;
             }
@@ -1126,11 +1177,8 @@ impl<L: StationLink> ControlledStation<L> {
                 .filter(|(_, p)| value::has_untimed_type(p.value.kind()))
                 .map(|(ioa, p)| (ioa, p.value))
                 .collect();
-            let replies = self.encode_points(ca, Cot { cause, ..Cot::new(cause).with_originator(asdu.cot.originator) }, &points);
-            self.reply_bytes(i, replies);
-            let mut termination = confirmation;
-            termination.cot = Cot { cause: Cause::ACTIVATION_TERMINATION, negative: false, ..asdu.cot };
-            self.reply_tagged(i, &termination, Some(ca));
+            let replies = self.encode_points(ca, Cot { cause, negative: false, ..asdu.cot }, &points);
+            self.reply_interrogation(i, &confirmation, replies);
         }
     }
 
@@ -1152,7 +1200,8 @@ impl<L: StationLink> ControlledStation<L> {
         for ca in self.targets(asdu.common_address) {
             let mut confirmation = asdu.clone();
             confirmation.common_address = ca;
-            if handler.counter_interrogation(ca, qcc) != Decision::Accept {
+            let test = asdu.cot.test;
+            if self.interrogating(i, &confirmation) || !test && handler.counter_interrogation(ca, qcc) != Decision::Accept {
                 self.mirror(i, &confirmation, Cause::ACTIVATION_CON, true);
                 continue;
             }
@@ -1165,6 +1214,7 @@ impl<L: StationLink> ControlledStation<L> {
                 }
                 match qcc.freeze() {
                     CounterInterrogation::READ => values.push((ioa, Value::Counter(p.frozen.unwrap_or(current)))),
+                    _ if test => {}
                     CounterInterrogation::FREEZE => p.frozen = Some(current),
                     CounterInterrogation::FREEZE_AND_RESET => {
                         p.frozen = Some(current);
@@ -1174,11 +1224,8 @@ impl<L: StationLink> ControlledStation<L> {
                 }
             }
             let cause = group.and_then(Cause::requested_by_counter_group).unwrap_or(Cause::REQUESTED_BY_GENERAL_COUNTER);
-            let replies = self.encode_points(ca, Cot::new(cause).with_originator(asdu.cot.originator), &values);
-            self.reply_bytes(i, replies);
-            let mut termination = confirmation;
-            termination.cot = Cot { cause: Cause::ACTIVATION_TERMINATION, negative: false, ..asdu.cot };
-            self.reply(i, &termination);
+            let replies = self.encode_points(ca, Cot { cause, negative: false, ..asdu.cot }, &values);
+            self.reply_interrogation(i, &confirmation, replies);
         }
     }
 
@@ -1198,7 +1245,7 @@ impl<L: StationLink> ControlledStation<L> {
         let format = if value::has_untimed_type(kind) { TimeFormat::None } else { TimeFormat::Cp56 };
         let time = point.time.unwrap_or_else(|| self.time());
         if let Some(objects) = value::pack(kind, format, &[(ioa, point.value, time)]) {
-            let reply = Asdu::new(ca, Cot::REQUEST.with_originator(asdu.cot.originator), objects);
+            let reply = Asdu::new(ca, Cot { negative: false, ..asdu.cot }, objects);
             self.reply(i, &reply);
         }
     }
@@ -1210,6 +1257,9 @@ impl<L: StationLink> ControlledStation<L> {
         }
         if ioa != Ioa(0) {
             return self.mirror(i, asdu, Cause::UNKNOWN_IOA, true);
+        }
+        if asdu.cot.test {
+            return self.mirror(i, asdu, Cause::ACTIVATION_CON, false);
         }
         let offset = time.clock_millis().and_then(|received| Some(received - self.clock.now().clock_millis()?));
         let accepted = if let Some(offset) = offset
@@ -1246,8 +1296,9 @@ impl<L: StationLink> ControlledStation<L> {
         if ioa != Ioa(0) {
             return self.mirror(i, asdu, Cause::UNKNOWN_IOA, true);
         }
-        let accepted = handler.reset_process(asdu.common_address, qrp) == Decision::Accept;
-        if accepted && qrp == ResetProcess::EVENT_BUFFER {
+        let test = asdu.cot.test;
+        let accepted = test || handler.reset_process(asdu.common_address, qrp) == Decision::Accept;
+        if accepted && !test && qrp == ResetProcess::EVENT_BUFFER {
             for g in &mut self.groups {
                 g.pending.clear();
             }
@@ -1273,18 +1324,7 @@ impl<L: StationLink> ControlledStation<L> {
             return self.mirror(i, asdu, Cause::UNKNOWN_IOA, true);
         }
         let request = ParameterRequest { connection, common_address: ca, ioa, parameter };
-        let accepted = handler.parameter(&request) == Decision::Accept;
-        if accepted && let Some(point) = self.database.point_mut(ca, ioa) {
-            let kpa = match parameter {
-                Parameter::Normalized(p) => Some(p.qualifier.kind()),
-                Parameter::Scaled(p) => Some(p.qualifier.kind()),
-                Parameter::Float(p) => Some(p.qualifier.kind()),
-                Parameter::Activation(_) => None,
-            };
-            if let Some(slot) = kpa.and_then(|k| usize::from(k).checked_sub(1)).and_then(|k| point.parameters.get_mut(k)) {
-                *slot = Some(parameter);
-            }
-        }
+        let accepted = asdu.cot.test || handler.parameter(&request) == Decision::Accept;
         self.mirror(i, asdu, confirm, !accepted);
     }
 
@@ -1303,6 +1343,7 @@ impl<L: StationLink> ControlledStation<L> {
         let cause = asdu.cot.cause;
         let select = command.is_select();
         let originator = asdu.cot.originator;
+        let test = asdu.cot.test;
         let type_id = asdu.type_id();
         let operation = OperationId(self.next_operation);
         self.next_operation = self.next_operation.saturating_add(1);
@@ -1314,9 +1355,12 @@ impl<L: StationLink> ControlledStation<L> {
             command: command.execute(),
             phase: if select { Phase::Select } else { Phase::Execute },
             originator,
-            test: asdu.cot.test,
+            test,
             time,
         };
+        if cause == Cause::ACTIVATION && time.is_some_and(|tag| self.is_stale(tag)) {
+            return self.out.push_back(Output::Event(ServerEvent::StaleCommand { request }));
+        }
         let decide = |station: &mut Self, reply, decision: Decision| {
             station.out.push_back(Output::Event(ServerEvent::CommandDecision { request, cancellation: cause == Cause::DEACTIVATION, decision }));
             station.mirror(i, asdu, reply, decision == Decision::Refuse);
@@ -1335,24 +1379,29 @@ impl<L: StationLink> ControlledStation<L> {
             return confirm(self, Cause::UNKNOWN_IOA, true);
         }
         let now = self.now;
-        let live = self.selections.get(&(ca, ioa)).copied().filter(|s| s.deadline > now);
+        let selection = self.selections.get(&(ca, ioa)).copied().filter(|s| s.deadline > now);
+        // Test and real commands do not see each other's selections.
+        let live = selection.filter(|s| s.test == test);
         let matches = live.is_some_and(|s| s.connection == connection && s.type_id == type_id && s.originator == originator && s.command == request.command);
         if cause == Cause::DEACTIVATION {
             if matches {
                 self.selections.remove(&(ca, ioa));
-                handler.cancel(&request);
+                if !test {
+                    handler.cancel(&request);
+                }
             }
             return confirm(self, Cause::DEACTIVATION_CON, !matches);
         }
         if select {
             let owned_by_other = live.is_some_and(|s| s.connection != connection || s.originator != originator);
-            if mode == CommandMode::Direct || kind == CommandKind::Bitstring || owned_by_other {
+            let hides_a_real_one = test && selection.is_some_and(|s| !s.test);
+            if mode == CommandMode::Direct || kind == CommandKind::Bitstring || owned_by_other || hides_a_real_one {
                 return confirm(self, Cause::ACTIVATION_CON, true);
             }
-            let accepted = handler.select(&request) == Decision::Accept;
+            let accepted = test || handler.select(&request, self.database.as_ref()) == Decision::Accept;
             if accepted {
                 let deadline = now + self.config.select_timeout;
-                self.selections.insert((ca, ioa), Selection { connection, type_id, originator, command: request.command, deadline });
+                self.selections.insert((ca, ioa), Selection { connection, type_id, originator, command: request.command, test, deadline });
                 self.deadline_dirty = true;
             } else {
                 self.selections.remove(&(ca, ioa));
@@ -1368,24 +1417,48 @@ impl<L: StationLink> ControlledStation<L> {
             CommandMode::Direct => live.is_none(),
             CommandMode::DirectOrSelect => live.is_none() || matches,
         };
-        let pending = self.pending_commands.values().filter(|p| p.request.connection == connection).count();
-        if !allowed || pending >= MAX_PENDING_COMMANDS {
+        if !allowed {
             return confirm(self, Cause::ACTIVATION_CON, true);
         }
-        match handler.execute(&request) {
+        if test {
+            confirm(self, Cause::ACTIVATION_CON, false);
+            return self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, false);
+        }
+        self.on_execute(i, asdu, request, handler);
+    }
+
+    fn on_execute(&mut self, i: usize, asdu: &Asdu, request: CommandRequest, handler: &mut dyn CommandHandler) {
+        let (ca, ioa, connection) = (request.common_address, request.ioa, request.connection);
+        let decide = |station: &mut Self, decision: Decision| {
+            station.out.push_back(Output::Event(ServerEvent::CommandDecision { request, cancellation: false, decision }));
+            station.mirror(i, asdu, Cause::ACTIVATION_CON, decision == Decision::Refuse);
+        };
+        let under_way = self.pending_commands.values().any(|p| (p.request.common_address, p.request.ioa) == (ca, ioa));
+        let pending = self.pending_commands.values().filter(|p| p.request.connection == connection).count();
+        if under_way || pending >= MAX_PENDING_COMMANDS {
+            return decide(self, Decision::Refuse);
+        }
+        match handler.execute(&request, self.database.as_ref()) {
             Decision::Accept => {
                 let accepted = handler.feedback(&request, self.database.as_ref()).is_none_or(|(ioa, value)| self.update(ca, ioa, value).is_ok());
-                confirm(self, Cause::ACTIVATION_CON, !accepted);
+                decide(self, Decision::from(accepted));
                 if accepted {
                     self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, false);
                 }
             }
             Decision::Pending => {
-                self.pending_commands.insert(operation, PendingCommand { request, asdu: asdu.clone() });
-                decide(self, Cause::ACTIVATION_CON, Decision::Pending);
+                self.pending_commands.insert(request.operation, PendingCommand { request, asdu: asdu.clone() });
+                decide(self, Decision::Pending);
             }
-            Decision::Refuse => confirm(self, Cause::ACTIVATION_CON, true),
+            Decision::Refuse => decide(self, Decision::Refuse),
         }
+    }
+
+    /// Whether a command's time tag lies outside the maximum age, or cannot be judged.
+    fn is_stale(&self, tag: Cp56Time2a) -> bool {
+        let Some(max) = self.config.max_command_age else { return false };
+        let age = tag.clock_millis().and_then(|sent| Some(self.time().clock_millis()?.abs_diff(sent)));
+        age.is_none_or(|age| u128::from(age) > max.as_millis())
     }
 
     /// The common addresses a request for `ca` addresses: all of them for the broadcast address.

@@ -24,6 +24,25 @@ pub enum Class {
     Two,
 }
 
+#[cfg(feature = "cs101")]
+impl Class {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Class::One => 0,
+            Class::Two => 1,
+        }
+    }
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Class::One => "class 1",
+            Class::Two => "class 2",
+        })
+    }
+}
+
 /// Why a link closed its connection: the link's own reason, kept as an error value.
 ///
 #[cfg_attr(feature = "cs104", doc = "```")]
@@ -176,6 +195,12 @@ pub trait StationLink {
     fn can_send(&self, class: Class) -> bool;
     /// Sends `asdu` (or queues it, for a polled link), or refuses it — never drops it.
     fn submit(&mut self, asdu: &[u8], class: Class, now: Instant) -> Result<(), LinkError>;
+    /// Takes back a submitted `asdu` whose transmission has not begun: true if it will never be
+    /// sent. A link that transmits at once has nothing to take back.
+    fn withdraw(&mut self, asdu: &[u8]) -> bool {
+        let _ = asdu;
+        false
+    }
     /// Starts data transfer (controlling side).
     fn start(&mut self, now: Instant) -> Result<(), LinkError>;
     /// Stops data transfer (controlling side).

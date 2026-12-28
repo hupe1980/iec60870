@@ -6,8 +6,8 @@
 
 pub use crate::asdu::{Asdu, AsduHeader, CaWidth, CotWidth, DecodeError, EncodeError, InformationObject, IoaWidth, Objects, Profile, Raw};
 pub use crate::station::{
-    Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Database, Decision, Event, Phase, Point, PointEntry, PointSource, Progress, ServerEvent,
-    TimeFormat, Value,
+    Command, CommandHandler, CommandKind, CommandMode, CommandRequest, Database, Decision, Error, Event, Phase, Point, PointEntry, PointSource, Progress,
+    RefuseCommands, ServerEvent, TimeFormat, Value,
 };
 #[cfg(feature = "std")]
 pub use crate::time::SystemClock;

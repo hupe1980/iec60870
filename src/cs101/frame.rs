@@ -570,6 +570,11 @@ impl FrameSplitter {
         if self.consumed > 0 { 0 } else { self.len }
     }
 
+    /// While a frame is incomplete: when it is given up if no further octet arrives.
+    pub fn receiving_until(&self) -> Option<Instant> {
+        if self.buffered() == 0 { None } else { self.last_octet.map(|last| last + self.char_timeout) }
+    }
+
     /// Original wire octets of the frame most recently returned by `next_frame`.
     /// Available until the next call to `next_frame`.
     pub fn frame_bytes(&self) -> &[u8] {

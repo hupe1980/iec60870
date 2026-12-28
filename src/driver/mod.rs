@@ -42,7 +42,7 @@ mod blocking;
 #[cfg(feature = "tokio")]
 mod tokio_driver;
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "cs104", feature = "std"))]
 pub(crate) use blocking::socket_timeout;
 #[cfg(feature = "std")]
 pub use blocking::{BlockingDriver, Transport};

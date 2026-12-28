@@ -86,12 +86,13 @@ impl Write for HandshakeIo<'_> {
 
 /// Runs the handshake to completion within one shared timeout.
 fn handshake(conn: &mut Connection, sock: &mut TcpStream, timeout: Duration) -> io::Result<()> {
+    let write_timeout = sock.write_timeout()?;
     let mut io = HandshakeIo { socket: sock, started: Instant::now(), timeout };
     while conn.is_handshaking() || conn.wants_write() {
         conn.complete_io(&mut io)?;
     }
     io.remaining()?;
-    match socket_timeout(sock.set_read_timeout(None)).and_then(|()| socket_timeout(sock.set_write_timeout(None))) {
+    match socket_timeout(sock.set_read_timeout(None)).and_then(|()| socket_timeout(sock.set_write_timeout(write_timeout))) {
         // The peer finished and already closed: the handshake stands; the first read reports it.
         Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(()),
         other => other,

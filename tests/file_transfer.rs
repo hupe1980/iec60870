@@ -18,12 +18,12 @@ fn download_is_byte_exact_across_sections_and_profiles() {
             .bind("127.0.0.1:0", database())
             .unwrap();
         let addr = server.local_addr().unwrap();
-        let handle = server.spawn(iec60870::station::RefuseCommands).unwrap();
+        let handle = server.spawn(RefuseCommands).unwrap();
         let mut client = iec60870::Client::builder().config(ClientConfig { profile, ..ClientConfig::default() }).connect(addr).unwrap();
         client.start().unwrap();
         assert_eq!(client.download(CA, Ioa(7), FileName(0)).unwrap(), data);
         assert_eq!(client.download(CA, Ioa(8), FileName(2)).unwrap(), []);
-        assert!(matches!(client.download(CA,Ioa(9),FileName(2)),Err(iec60870::Error::Negative{cot}) if cot.cause==Cause::UNKNOWN_IOA));
+        assert!(matches!(client.download(CA,Ioa(9),FileName(2)),Err(Error::Negative{cot}) if cot.cause==Cause::UNKNOWN_IOA));
         handle.shutdown();
     }
 }
@@ -32,9 +32,7 @@ fn download_rejects_oversized_file_before_calling_it() {
     let mut r = MasterRig::new(ClientConfig { files: FileConfig { max_length: 1, ..FileConfig::default() }, ..ClientConfig::default() });
     let id = r.master.download(CA, Ioa(7), FileName(2), r.now).unwrap();
     r.reply(&Asdu::new(CA, Cot::FILE_TRANSFER, InformationObject::new(Ioa(7), FileReady { name: 2, length: 2, qualifier: 0 })));
-    assert!(
-        r.events.iter().any(|e| matches!(e,Event::Request{id:i,progress:Progress::Failed(iec60870::Error::File(FileError::TooLarge{length:2}))} if *i==id))
-    );
+    assert!(r.events.iter().any(|e| matches!(e,Event::Request{id:i,progress:Progress::Failed(Error::File(FileError::TooLarge{length:2}))} if *i==id)));
 }
 
 fn response(objects: impl Into<Objects>) -> Asdu {
@@ -66,7 +64,9 @@ fn checksum_failure_retries_only_the_bad_section_and_rejects_a_bad_file() {
             r.reply(&response(InformationObject::new(ioa, LastSection { name: 2, section: 1, qualifier: 1, checksum: if file_bad { 4 } else { 3 } })));
         }
         if retry_bad || file_bad {
-            assert!(r.events.iter().any(|e|matches!(e, Event::Request{progress:Progress::Failed(iec60870::Error::File(FileError::Checksum{section})),..} if *section==retry_bad.then_some(1))));
+            assert!(r.events.iter().any(
+                |e| matches!(e, Event::Request{progress:Progress::Failed(Error::File(FileError::Checksum{section})),..} if *section==retry_bad.then_some(1))
+            ));
             assert!(!r.events.iter().any(|e| matches!(e, Event::File { .. })));
         } else {
             assert!(r.events.iter().any(|e| matches!(e,Event::File{data,..} if data==&[1,2])));
@@ -81,7 +81,7 @@ fn section_overrun_fails_before_returning_data() {
     r.reply(&response(InformationObject::new(ioa, FileReady { name: 2, length: 2, qualifier: 0 })));
     r.reply(&response(InformationObject::new(ioa, SectionReady { name: 2, section: 1, length: 1, qualifier: 0 })));
     r.reply(&response(InformationObject::new(ioa, Segment { name: 2, section: 1, data: vec![1, 2] })));
-    assert!(r.events.iter().any(|e| matches!(e, Event::Request { progress: Progress::Failed(iec60870::Error::File(FileError::Protocol(_))), .. })));
+    assert!(r.events.iter().any(|e| matches!(e, Event::Request { progress: Progress::Failed(Error::File(FileError::Protocol(_))), .. })));
     assert!(!r.events.iter().any(|e| matches!(e, Event::File { .. })));
 }
 #[test]
@@ -124,7 +124,7 @@ fn interrupted_client_drops_partial_download() {
     r.reply(&response(InformationObject::new(ioa, Segment { name: 2, section: 1, data: vec![1] })));
     r.master.handle_disconnect(r.now);
     r.pump();
-    assert!(r.events.iter().any(|e| matches!(e,Event::Request{id:r,progress:Progress::Failed(iec60870::Error::Disconnected(_))} if *r==id)));
+    assert!(r.events.iter().any(|e| matches!(e,Event::Request{id:r,progress:Progress::Failed(Error::Disconnected(_))} if *r==id)));
     assert!(!r.events.iter().any(|e| matches!(e, Event::File { .. })));
 }
 
@@ -162,7 +162,7 @@ fn cancel_download_targets_one_request_and_uses_resolved_name() {
     r.pump();
     assert!(r.master.is_pending(point));
     assert!(matches!(&r.received.last().unwrap().objects,Objects::CallSelect(o) if o[0].element==CallSelect{name:2,section:0,qualifier:3}));
-    assert!(r.events.iter().any(|e| matches!(e, Event::Request{id:r,progress:Progress::Failed(iec60870::Error::File(FileError::Cancelled))} if *r==id)));
+    assert!(r.events.iter().any(|e| matches!(e, Event::Request{id:r,progress:Progress::Failed(Error::File(FileError::Cancelled))} if *r==id)));
 }
 
 #[cfg(feature = "tokio")]
@@ -189,10 +189,7 @@ async fn dropping_download_future_deactivates_selected_file() {
     }
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            if matches!(
-                client.next_event().await.unwrap(),
-                Some(Event::Request { progress: Progress::Failed(iec60870::Error::File(FileError::Cancelled)), .. })
-            ) {
+            if matches!(client.next_event().await.unwrap(), Some(Event::Request { progress: Progress::Failed(Error::File(FileError::Cancelled)), .. })) {
                 break;
             }
         }

@@ -3,25 +3,10 @@
 use core::fmt;
 use core::time::Duration;
 
+pub use crate::role::Role;
+pub use crate::station::Class;
+
 use super::frame::{AddressWidth, DEFAULT_CHAR_TIMEOUT, DEFAULT_IDLE_GAP, LinkAddress};
-
-/// Which end of a balanced link this is; it decides the DIR bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// The controlling station (master): sends DIR = 1.
-    Controlling,
-    /// The controlled station (outstation): sends DIR = 0.
-    Controlled,
-}
-
-impl fmt::Display for Role {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Role::Controlling => "controlling",
-            Role::Controlled => "controlled",
-        })
-    }
-}
 
 /// The transmission procedure of a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,33 +29,6 @@ impl fmt::Display for Mode {
     }
 }
 
-/// The class of user data: class 1 is polled first and announced by ACD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Class {
-    /// Class 1: responses, spontaneous events — anything urgent.
-    One,
-    /// Class 2: cyclic and background data.
-    Two,
-}
-
-impl Class {
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Class::One => 0,
-            Class::Two => 1,
-        }
-    }
-}
-
-impl fmt::Display for Class {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Class::One => "class 1",
-            Class::Two => "class 2",
-        })
-    }
-}
-
 /// The parameters of a 101 link.
 ///
 /// Change a field with struct update syntax:
@@ -87,8 +45,9 @@ pub struct Config {
     /// The width of the link address field. Default: one octet.
     pub address_width: AddressWidth,
     /// How long a primary waits for the answer to a frame before repeating it. It must cover
-    /// the transmission of the longest request and the longest answer at the line's bit rate
-    /// (about 290 ms for a full frame at 9600 bit/s) plus the peer's turnaround. Default 500 ms.
+    /// the longest request at the line's bit rate (about 300 ms at 9600 bit/s) plus the peer's
+    /// turnaround; it does not run out while an answer is arriving. Default 500 ms;
+    /// [`for_baud_rate`](Self::for_baud_rate) derives it for slower lines.
     pub response_timeout: Duration,
     /// How often a frame is repeated after the first transmission before the primary gives up.
     /// Default 3.
@@ -128,7 +87,44 @@ impl Default for Config {
     }
 }
 
+/// Start, 8 data, parity and stop bit.
+const BITS_PER_CHAR: u64 = 11;
+
+/// The time a full-length frame takes at `baud_rate`.
+pub(crate) const fn full_frame_time(baud_rate: u32) -> Duration {
+    let baud = if baud_rate == 0 { 1 } else { baud_rate as u64 };
+    Duration::from_micros((super::frame::MAX_FRAME_LEN as u64 * BITS_PER_CHAR * 1_000_000).div_ceil(baud))
+}
+
 impl Config {
+    /// The defaults with timers that fit `baud_rate`: a full-length request plus 500 ms for the
+    /// answer to begin, and at least 33 bit times of idle line between frames.
+    ///
+    /// ```
+    /// use iec60870::cs101::Config;
+    ///
+    /// let config = Config::for_baud_rate(1200);
+    /// assert_eq!(config.response_timeout.as_millis(), 2892);
+    /// ```
+    pub const fn for_baud_rate(baud_rate: u32) -> Self {
+        let baud = if baud_rate == 0 { 1 } else { baud_rate as u64 };
+        let idle = (33_000_000u64).div_ceil(baud);
+        let idle_us = if idle > 10_000 { idle } else { 10_000 };
+        let char_us = if idle_us * 4 > 300_000 { idle_us * 4 } else { 300_000 };
+        Config {
+            address_width: AddressWidth::One,
+            response_timeout: full_frame_time(baud_rate).saturating_add(Duration::from_millis(500)),
+            retries: 3,
+            poll_interval: Duration::from_millis(100),
+            reset_interval: Duration::from_secs(5),
+            test_interval: Duration::from_secs(5),
+            char_timeout: Duration::from_micros(char_us),
+            idle_gap: Duration::from_micros(idle_us),
+            single_char_ack: true,
+            queue_len: 64,
+        }
+    }
+
     /// Checks every parameter: no timer zero, `queue_len` at least 1, `idle_gap` less than
     /// `char_timeout`.
     pub fn validate(&self) -> Result<(), ConfigError> {

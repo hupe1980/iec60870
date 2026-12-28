@@ -29,6 +29,6 @@ fn demo_outstation() -> std::io::Result<String> {
     db.insert(ca, Ioa(201), -7i16);
     let server = iec60870::Server::bind("127.0.0.1:0", db)?;
     let addr = server.local_addr()?;
-    server.spawn(iec60870::station::RefuseCommands)?;
+    server.spawn(RefuseCommands)?;
     Ok(addr.to_string())
 }

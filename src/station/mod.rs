@@ -71,7 +71,7 @@ mod file_store;
 #[cfg(feature = "file-store-fs")]
 pub use directory_store::DirectoryFileStore;
 #[cfg(feature = "file-transfer")]
-pub use file_store::{FileConfig, FileError, FileInfo, FileName, FileStatus, FileStore, MemoryFileStore, TransferOutcome, checksum};
+pub use file_store::{FileConfig, FileContent, FileError, FileInfo, FileName, FileStatus, FileStore, MemoryFileStore, OpenFile, TransferOutcome, checksum};
 mod error;
 mod link;
 mod value;

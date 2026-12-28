@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::fmt;
 
-use super::command::{CommandKind, CommandMode, Parameter};
+use super::command::{CommandKind, CommandMode};
 use super::value::{TimeFormat, Value, ValueKind};
 use crate::time::Cp56Time2a;
 use crate::types::{BinaryCounterReading, CommonAddress, Ioa};
@@ -21,7 +21,6 @@ pub struct PointEntry {
     pub(crate) background: bool,
     pub(crate) counter_group: Option<u8>,
     pub(crate) frozen: Option<BinaryCounterReading>,
-    pub(crate) parameters: [Option<Parameter>; 4],
 }
 
 impl PointEntry {
@@ -41,7 +40,6 @@ impl PointEntry {
             background: false,
             counter_group: None,
             frozen: None,
-            parameters: [None; 4],
         }
     }
 

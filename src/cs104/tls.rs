@@ -1,7 +1,7 @@
 //! Connecting and accepting 104 links over TLS (IEC 62351-3).
 
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 
 use super::config::{Config, Role};
 use super::link::Cs104Link;
@@ -31,18 +31,8 @@ fn invalid(e: impl Into<std::boxed::Box<dyn core::error::Error + Send + Sync>>) 
 /// ```
 pub fn connect_tls(addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientConfig, config: Config) -> io::Result<BlockingDriver<Cs104Link, TlsStream>> {
     let link = Cs104Link::new(Role::Controlling, config).map_err(invalid)?;
-    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
-    for addr in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, config.t0) {
-            Ok(stream) => {
-                stream.set_nodelay(true)?;
-                let stream = tls.connect(stream, server_name, config.t0)?;
-                return Ok(BlockingDriver::new(link, stream));
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    let stream = tls.connect(super::dial(addr, &config)?, server_name, config.t0)?;
+    Ok(BlockingDriver::new(link, stream))
 }
 
 /// [`accept`](super::accept) over TLS: accepts the next connection on `listener`, runs the
@@ -56,8 +46,7 @@ pub fn connect_tls(addr: impl ToSocketAddrs, server_name: &str, tls: &TlsClientC
 pub fn accept_tls(listener: &TcpListener, tls: &TlsServerConfig, config: Config) -> io::Result<(BlockingDriver<Cs104Link, TlsStream>, SocketAddr)> {
     let link = Cs104Link::new(Role::Controlled, config).map_err(invalid)?;
     let (stream, peer) = listener.accept()?;
-    stream.set_nodelay(true)?;
-    let stream = tls.accept(stream, config.t0)?;
+    let stream = tls.accept(super::tcp::prepare(stream, &config)?, config.t0)?;
     Ok((BlockingDriver::new(link, stream), peer))
 }
 
@@ -66,7 +55,7 @@ mod tokio_io {
     use std::io;
     use std::net::SocketAddr;
 
-    use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+    use tokio::net::{TcpListener, ToSocketAddrs};
 
     use super::invalid;
     use crate::cs104::{Config, Cs104Link, Role};
@@ -82,8 +71,7 @@ mod tokio_io {
         config: Config,
     ) -> io::Result<TokioDriver<Cs104Link, AsyncTlsStream>> {
         let link = Cs104Link::new(Role::Controlling, config).map_err(invalid)?;
-        let stream = tokio::time::timeout(config.t0, TcpStream::connect(addr)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        stream.set_nodelay(true)?;
+        let stream = crate::cs104::dial_async(addr, &config).await?;
         let stream = tls.connect_async(stream, server_name, config.t0).await?;
         Ok(TokioDriver::new(link, stream))
     }

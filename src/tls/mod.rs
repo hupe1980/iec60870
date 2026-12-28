@@ -24,6 +24,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! `X509 CRL` sections beside the trust anchors are enforced, and sessions are never resumed.
+//!
 //! The station level takes the same configurations: `Client::connect_tls` and
 //! `Server::builder().tls(..)`, and their async twins.
 //!
@@ -50,7 +52,7 @@
 //! Versions: TLS 1.3 and 1.2 ([`PROTOCOL_VERSIONS`]). Every [`SecurityEvent::Established`]
 //! names the negotiated key exchange group, and `rustls_config().fips()` says whether a configuration is FIPS-approved.
 //! [`TlsClientConfig::from_rustls`] and [`TlsServerConfig::from_rustls`] accept a configuration
-//! the application built itself — certificate pinning, revocation lists, a hardware key. The
+//! the application built itself — certificate pinning, a hardware key. The
 //! registered port is [`DEFAULT_TLS_PORT`](crate::cs104::DEFAULT_TLS_PORT) (19998).
 //!
 //! # Deviations from IEC 62351-3 (PIXIT)
@@ -80,6 +82,7 @@ mod tokio;
 pub use config::{CIPHER_SUITES, PROTOCOL_VERSIONS, TlsClientConfig, TlsServerConfig};
 pub use error::{SecurityEvent, TlsError};
 pub use stream::TlsStream;
+pub(crate) use stream::TlsWriter;
 #[cfg(feature = "tokio")]
 pub use tokio::AsyncTlsStream;
 

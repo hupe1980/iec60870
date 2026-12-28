@@ -105,6 +105,24 @@ fn causes(seen: &[Seen]) -> Vec<(u8, u8, bool)> {
     seen.iter().map(|s| (s.type_id, s.cot, s.negative)).collect()
 }
 
+/// Accepts and records every command, and carries out a reset process.
+struct Outstation {
+    executed: Arc<Mutex<Vec<CommandRequest>>>,
+    resets: Arc<Mutex<Vec<CommonAddress>>>,
+}
+
+impl CommandHandler for Outstation {
+    fn execute(&mut self, request: &CommandRequest, _: &dyn PointSource) -> Decision {
+        self.executed.lock().unwrap().push(*request);
+        Decision::Accept
+    }
+
+    fn reset_process(&mut self, common_address: CommonAddress, _: ResetProcess) -> Decision {
+        self.resets.lock().unwrap().push(common_address);
+        Decision::Accept
+    }
+}
+
 #[test]
 fn lib60870_client_runs_every_procedure_against_our_server() {
     let Some(image) = image() else { return };
@@ -120,13 +138,8 @@ fn lib60870_client_runs_every_procedure_against_our_server() {
     let server = builder.bind(("0.0.0.0", 0), database()).unwrap();
     let port = server.local_addr().unwrap().port();
     let executed: Arc<Mutex<Vec<CommandRequest>>> = Arc::default();
-    let log = Arc::clone(&executed);
-    let handle = server
-        .spawn(move |r: &CommandRequest| {
-            log.lock().unwrap().push(*r);
-            Decision::Accept
-        })
-        .unwrap();
+    let resets: Arc<Mutex<Vec<CommonAddress>>> = Arc::default();
+    let handle = server.spawn(Outstation { executed: Arc::clone(&executed), resets: Arc::clone(&resets) }).unwrap();
 
     let host = if linux() { "127.0.0.1" } else { "host.docker.internal" };
     let mut cmd = Process::new("docker");
@@ -178,6 +191,7 @@ fn lib60870_client_runs_every_procedure_against_our_server() {
     assert_eq!(causes(&step(&lines, "unknown-ioa")), [(45, 47, true)]);
     assert_eq!(causes(&step(&lines, "unselected")), [(45, 7, true)]);
     assert_eq!(causes(&step(&lines, "reset")), [(105, 7, false)]);
+    assert_eq!(*resets.lock().unwrap(), [CA]);
 
     let executed = executed.lock().unwrap();
     // 14 direct + 12 after a select; neither the unknown IOA nor the unselected execute.

@@ -6,7 +6,8 @@
 //!
 //! Every end submits uniquely numbered ASDUs at random times. The line drops frames, flips one
 //! bit in a frame, truncates frames, glues garbage to the front of a frame, injects bursts of
-//! garbage on the idle line, and splits frames into pieces. A fault-free tail follows.
+//! garbage on the idle line, splits frames into pieces, and on half the seeds delays every
+//! frame, up to a round trip beyond the response timeout. A tail without corruption follows.
 //!
 //! The property, for every submitted ASDU: it is delivered at most once; if its sender saw
 //! `Acknowledged` it was delivered exactly once; and by the end its sender saw `Acknowledged`
@@ -132,6 +133,9 @@ struct Sim {
     /// (time, order) → (receiver, octets).
     line: BTreeMap<(u64, u64), (usize, Vec<u8>)>,
     order: u64,
+    /// One-way delay of the line. Above half the response timeout every request is repeated
+    /// before its first answer arrives.
+    latency: u64,
     fates: HashMap<u32, Fate>,
     faults: Faults,
     log: Vec<String>,
@@ -153,6 +157,7 @@ impl Sim {
         let wire = self.nodes[from].wire;
         let start = self.wire_free[wire].max(self.now) + 1;
         self.wire_free[wire] = start + 2 + 6;
+        let start = start + self.latency;
         let hears = self.nodes[from].hears.clone();
         let f = self.faults;
         for to in hears {
@@ -204,8 +209,7 @@ impl Sim {
                 fate.delivered += 1;
                 assert!(fate.delivered <= if fate.broadcast { 2 } else { 1 }, "ASDU {id} delivered twice");
             }
-            Event::Acknowledged { station, class, count } => {
-                assert_eq!(count, 1);
+            Event::Acknowledged { station, class } => {
                 let id = self.nodes[i].fifo.get_mut(&(station, class)).and_then(VecDeque::pop_front).expect("acknowledged with nothing outstanding");
                 let fate = self.fates.get_mut(&id).unwrap();
                 if station != LinkAddress(255) && fate.delivered != 1 {
@@ -312,6 +316,11 @@ fn schedule(rng: &mut Rng, next_id: &mut u32, fates: &mut HashMap<u32, Fate>, st
     v.into()
 }
 
+/// No delay for half the seeds, 1–50 ms one way for the others.
+fn latency(rng: &mut Rng) -> u64 {
+    if rng.chance(500) { 0 } else { 1 + rng.below(50) }
+}
+
 const ACTIVE: u64 = 20_000;
 const TAIL: u64 = 15_000;
 
@@ -365,7 +374,8 @@ fn unbalanced(seed: u64) -> (usize, usize, usize, [u32; 6]) {
         node(Cs101Link::secondary(a, c).unwrap(), 0, vec![0, 2], sa),
         node(Cs101Link::secondary(b, c).unwrap(), 0, vec![0, 1], sb),
     ];
-    let sim = Sim { rng, now: 0, nodes, wire_free: vec![0], line: BTreeMap::new(), order: 0, fates, faults: FAULTS, log: Vec::new() };
+    let latency = latency(&mut rng);
+    let sim = Sim { rng, now: 0, nodes, wire_free: vec![0], line: BTreeMap::new(), order: 0, latency, fates, faults: FAULTS, log: Vec::new() };
     finish(sim, seed, "unbalanced")
 }
 
@@ -381,7 +391,8 @@ fn balanced(seed: u64) -> (usize, usize, usize, [u32; 6]) {
         node(Cs101Link::balanced(Role::Controlling, a, b, c).unwrap(), 0, vec![1], pa),
         node(Cs101Link::balanced(Role::Controlled, b, a, c).unwrap(), 1, vec![0], pb),
     ];
-    let sim = Sim { rng, now: 0, nodes, wire_free: vec![0, 0], line: BTreeMap::new(), order: 0, fates, faults: FAULTS, log: Vec::new() };
+    let latency = latency(&mut rng);
+    let sim = Sim { rng, now: 0, nodes, wire_free: vec![0, 0], line: BTreeMap::new(), order: 0, latency, fates, faults: FAULTS, log: Vec::new() };
     finish(sim, seed, "balanced")
 }
 

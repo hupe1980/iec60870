@@ -276,3 +276,109 @@ fn invalid_local_clock_fails_before_link_activation() {
         iec60870::station::ControllingStation::new(iec60870::cs104::Cs104Link::controlling(), ClientConfig::default(), || clock().with_invalid(true));
     assert!(matches!(master.clock_sync(CA, Instant::ZERO), Err(Error::InvalidArgument(_))));
 }
+
+/// The ASDUs passed on because no request was answered by them.
+fn unmatched(r: &MasterRig) -> usize {
+    r.events.iter().filter(|e| matches!(e, Event::Asdu(_))).count()
+}
+
+#[test]
+fn only_the_mirrored_request_is_an_answer() {
+    let mut r = rig();
+    let id = r.master.select_and_execute(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    let select = r.received[0].clone();
+    let confirm = |element: SingleCommand, cot: Cot| Asdu::new(CA, cot, InformationObject::new(Ioa(5000), element));
+    let near_misses = [
+        confirm(SingleCommand::new(false).select(), Cot::ACTIVATION_CON),
+        confirm(SingleCommand::new(true), Cot::ACTIVATION_CON),
+        confirm(SingleCommand::new(true).select(), Cot::ACTIVATION_CON.with_originator(9)),
+        confirm(SingleCommand::new(true).select(), Cot::ACTIVATION_CON.test()),
+        confirm(SingleCommand::new(true).select(), Cot::DEACTIVATION_CON),
+        confirm(SingleCommand::new(false).select(), Cot::ACTIVATION_CON.negative()),
+        confirm(SingleCommand::new(true).select(), Cot::ACTIVATION_TERMINATION),
+    ];
+    for (n, near_miss) in near_misses.iter().enumerate() {
+        r.reply(near_miss);
+        assert!(r.progress(id).is_empty(), "{near_miss}");
+        assert_eq!(unmatched(&r), n + 1);
+        assert_eq!(r.received.len(), 1, "no execute was sent");
+    }
+    r.reply(&Asdu { cot: Cot::ACTIVATION_CON, ..select });
+    assert_eq!(r.progress(id), ["Selected"]);
+    // A termination before the execute's confirmation completes nothing.
+    r.mirror(Cause::ACTIVATION_TERMINATION, false);
+    assert_eq!(r.progress(id), ["Selected"]);
+    r.mirror(Cause::ACTIVATION_CON, false);
+    r.mirror(Cause::ACTIVATION_TERMINATION, false);
+    assert_eq!(r.progress(id), ["Selected", "Confirmed", "Completed"]);
+}
+
+#[test]
+fn a_command_that_never_left_is_never_sent_and_says_so() {
+    let config = ClientConfig { confirmation_timeout: Duration::from_secs(5), ..ClientConfig::default() };
+    let mut r = MasterRig::new(config);
+    // The outstation is deaf: twelve reads fill the window, the command waits.
+    for ioa in 0..12 {
+        r.master.read(CA, Ioa(ioa), r.now).unwrap();
+    }
+    let id = r.master.command(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.now += Duration::from_secs(6);
+    iec60870::driver::Protocol::handle_timeout(&mut r.master, r.now);
+    r.pump();
+    assert_eq!(r.progress(id), ["Failed(timed out awaiting transmission; it was not sent)"]);
+    assert_eq!(r.received.len(), 12);
+    assert!(r.received.iter().all(|a| a.type_id() == TypeId::C_RD_NA_1), "the command was withdrawn");
+    // It never left, so it may be requested again at once.
+    r.master.command(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+}
+
+#[test]
+fn a_timed_out_command_blocks_its_address_until_the_late_answer() {
+    let mut r = rig();
+    let command = |r: &mut MasterRig| r.master.command(CA, Ioa(5000), Command::single(true), r.now);
+    let first = command(&mut r).unwrap();
+    r.pump();
+    r.advance(Duration::from_secs(16));
+    assert_eq!(r.progress(first), ["Failed(timed out awaiting the activation confirmation)"]);
+    assert!(matches!(command(&mut r), Err(Error::Busy)));
+    r.master.command(CA, Ioa(5001), Command::single(true), r.now).unwrap();
+    r.pump();
+    let late = r.received[0].clone();
+    r.reply(&Asdu { cot: Cot::ACTIVATION_CON, ..late.clone() });
+    assert!(matches!(command(&mut r), Err(Error::Busy)), "its termination is still to come");
+    r.reply(&Asdu { cot: Cot::ACTIVATION_TERMINATION, ..late });
+    let second = command(&mut r).unwrap();
+    assert!(r.progress(second).is_empty());
+    // Without a late answer the block ends after one more confirmation timeout.
+    r.pump();
+    r.advance(Duration::from_secs(16));
+    assert!(matches!(command(&mut r), Err(Error::Busy)));
+    r.advance(Duration::from_secs(15));
+    command(&mut r).unwrap();
+}
+
+#[test]
+fn an_interrogation_lasts_as_long_as_replies_keep_coming() {
+    let mut r = rig();
+    let id = r.master.interrogate(CA, Interrogation::STATION, r.now).unwrap();
+    r.pump();
+    r.mirror(Cause::ACTIVATION_CON, false);
+    for ioa in 0..15 {
+        r.advance(Duration::from_secs(5));
+        r.reply(&Asdu::new(CA, Cot::INTERROGATED_BY_STATION, InformationObject::new(Ioa(ioa), SinglePoint::new(true))));
+    }
+    assert_eq!(r.progress(id), ["Confirmed"]);
+    for _ in 0..13 {
+        r.advance(Duration::from_secs(5));
+    }
+    assert_eq!(r.progress(id).len(), 2, "silence still ends it");
+}
+
+#[test]
+fn undecodable_asdus_are_counted() {
+    let mut r = rig();
+    r.outstation.submit(&[1, 1, 3, 0, 1, 0, 9], r.now).unwrap();
+    r.pump();
+    assert_eq!(r.master.dropped_asdus(), 1);
+}

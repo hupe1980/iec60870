@@ -161,7 +161,7 @@ fn end_to_end_class1_and_class2_arrive_and_are_acknowledged() {
     // Class 1 first, though submitted second.
     assert_eq!(line.asdus(0), [(A, vec![1, 1, 3, 1, 1, 0, 1]), (A, vec![2, 1, 3, 1, 1, 0, 1])]);
     let acks: Vec<_> = line.events[1].iter().filter(|e| matches!(e, Event::Acknowledged { .. })).collect();
-    assert_eq!(acks, [&Event::Acknowledged { station: A, class: Class::One, count: 1 }, &Event::Acknowledged { station: A, class: Class::Two, count: 1 }]);
+    assert_eq!(acks, [&Event::Acknowledged { station: A, class: Class::One }, &Event::Acknowledged { station: A, class: Class::Two }]);
     assert!(line.links[0].is_up(A) && line.links[1].is_up(A));
 }
 
@@ -186,7 +186,7 @@ fn repeated_fcb_gets_the_identical_response_and_nothing_is_dequeued() {
     // A toggled FCB confirms the first answer and fetches the next.
     s.handle_input(&primary_frame(AddressWidth::One, A, PrimaryFunction::RequestClass1, false, true, &[]), ms(700));
     let (third, events) = drain(&mut s);
-    assert_eq!(events, [Event::Acknowledged { station: A, class: Class::One, count: 1 }]);
+    assert_eq!(events, [Event::Acknowledged { station: A, class: Class::One }]);
     assert!(matches!(decode(&third), Frame::Variable { user_data: [1, 1, 3, 1, 2, 0, 1], .. }));
 }
 
@@ -242,7 +242,7 @@ fn balanced_runs_both_directions_with_dir() {
     assert_eq!(line.asdus(0), [(LinkAddress(2), vec![0x01, 1, 3, 1, 1, 0, 1])]);
     assert!(line.events[0].contains(&Event::Started { station: LinkAddress(2) }));
     assert!(line.events[1].contains(&Event::Started { station: LinkAddress(1) }));
-    assert!(line.events[0].contains(&Event::Acknowledged { station: LinkAddress(2), class: Class::One, count: 1 }));
+    assert!(line.events[0].contains(&Event::Acknowledged { station: LinkAddress(2), class: Class::One }));
 
     // DIR: every frame of the controlling end has DIR = 1, of the controlled end DIR = 0.
     let mut c = Cs101Link::balanced(Role::Controlling, LinkAddress(1), LinkAddress(2), config).unwrap();
@@ -351,7 +351,7 @@ fn broadcast_is_delivered_and_never_answered() {
         let own = if i == 1 { A } else { B };
         assert_eq!(line.asdus(i), [(own, vec![0x67, 1, 6, 0xFF, 0, 0, 1, 2, 3, 4, 5, 6, 7])]);
     }
-    assert!(line.events[0].contains(&Event::Acknowledged { station: LinkAddress(255), class: Class::One, count: 1 }));
+    assert!(line.events[0].contains(&Event::Acknowledged { station: LinkAddress(255), class: Class::One }));
     assert!(line.links[1].stats().frames > before.0 && line.links[2].stats().frames > before.1);
 
     // A broadcast with any other function is ignored, and never answered.
@@ -399,7 +399,7 @@ fn a_silent_outstation_is_stopped_and_does_not_stall_the_other() {
     for k in 0..20u8 {
         line.links[1].submit(&[1, 1, 3, 1, k, 0, 1], Class::Two, ms(210)).unwrap();
     }
-    line.run(210, 3000, 10);
+    line.run(210, 5000, 10);
     let stopped: Vec<_> = line.events[0].iter().filter(|e| matches!(e, Event::Stopped { .. })).collect();
     assert_eq!(stopped, [&Event::Stopped { station: B, reason: StopReason::NoResponse }]);
     // B may or may not have received the user data: it is reported, not silently dropped.
@@ -407,7 +407,7 @@ fn a_silent_outstation_is_stopped_and_does_not_stall_the_other() {
     assert_eq!(line.asdus(0).len(), 20, "A kept being polled");
     // B comes back: the master resets it after reset_interval.
     line.mute[2] = false;
-    line.run(3010, 6000, 10);
+    line.run(5010, 8000, 10);
     assert!(line.links[0].is_up(B));
     assert_eq!(line.events[0].iter().filter(|e| **e == Event::Started { station: B }).count(), 2);
 }
@@ -495,7 +495,7 @@ fn busy_secondary_sets_dfc_and_the_master_holds_user_data() {
     line.links[1].set_busy(false);
     line.run(610, 1200, 10);
     assert_eq!(line.asdus(1), [(A, ASDU.to_vec())]);
-    assert!(line.events[0].contains(&Event::Acknowledged { station: A, class: Class::One, count: 1 }));
+    assert!(line.events[0].contains(&Event::Acknowledged { station: A, class: Class::One }));
 }
 
 #[test]
@@ -593,4 +593,322 @@ fn deadlines_are_reported() {
         }
     }
     assert_eq!(deadline, Some(ms(500)), "the response timeout of the status request");
+}
+
+// ── recovery: late answers, restarts, slow and shared lines ─────────────────
+
+const TAP_UP: &[u8] = &[0x2F, 1, 6, 1, 1, 0, 2];
+const TAP_DOWN: &[u8] = &[0x2F, 1, 6, 1, 2, 0, 1];
+
+/// A primary whose link to `A` is up, with its first class 2 poll answered "no data" at 0 ms.
+fn up_primary(stations: &[LinkAddress], config: Config) -> Cs101Link {
+    let mut m = Cs101Link::primary(stations, config).unwrap();
+    m.handle_timeout(ms(0));
+    for _ in stations {
+        for function in [SecondaryFunction::LinkStatus, SecondaryFunction::Ack] {
+            let (tx, _) = drain(&mut m);
+            let Frame::Fixed { address, .. } = decode(&tx) else { panic!("{tx:02x?}") };
+            m.handle_input(&secondary_frame(address, function, false, false, &[]), ms(0));
+        }
+    }
+    for _ in stations {
+        let (tx, _) = drain(&mut m);
+        let Frame::Fixed { address, .. } = decode(&tx) else { panic!("{tx:02x?}") };
+        m.handle_input(&secondary_frame(address, SecondaryFunction::NoData, false, false, &[]), ms(0));
+    }
+    assert!(drain(&mut m).0.is_empty());
+    m
+}
+
+fn acknowledged(events: &[Event]) -> usize {
+    events.iter().filter(|e| matches!(e, Event::Acknowledged { .. })).count()
+}
+
+#[test]
+fn a_command_whose_ack_was_lost_is_not_sent_again_after_a_restart() {
+    let mut m = up_primary(&[A], Config::default());
+    m.submit(TAP_UP, Class::One, ms(1)).unwrap();
+    assert!(matches!(decode(&drain(&mut m).0), Frame::Variable { user_data: TAP_UP, .. }));
+    // Delivered, but the acknowledgment is lost and the outstation restarts.
+    m.handle_timeout(ms(501));
+    assert!(matches!(decode(&drain(&mut m).0), Frame::Variable { user_data: TAP_UP, .. }));
+    let mut restarted = Cs101Link::secondary(A, Config::default()).unwrap();
+    m.handle_input(&secondary_frame(A, SecondaryFunction::NotFunctioning, false, false, &[]), ms(510));
+    let (_, events) = drain(&mut m);
+    assert!(events.contains(&Event::Unconfirmed { station: A, class: Class::One, asdu: TAP_UP.to_vec() }), "{events:?}");
+    let mut line = Line::new(vec![m, {
+        restarted.handle_timeout(ms(510));
+        restarted
+    }]);
+    line.run(520, 3000, 10);
+    assert!(line.links[0].is_up(A));
+    assert!(line.asdus(1).is_empty(), "the command must not reach the outstation a second time");
+}
+
+#[test]
+fn a_command_refused_before_delivery_is_sent_after_the_reset() {
+    let mut m = up_primary(&[A], Config::default());
+    m.submit(TAP_UP, Class::One, ms(1)).unwrap();
+    drain(&mut m);
+    m.handle_input(&secondary_frame(A, SecondaryFunction::NotFunctioning, false, false, &[]), ms(5));
+    let mut line = Line::new(vec![m, Cs101Link::secondary(A, Config::default()).unwrap()]);
+    line.run(10, 1000, 10);
+    assert_eq!(line.asdus(1), [(A, TAP_UP.to_vec())]);
+}
+
+#[test]
+fn a_late_acknowledgment_does_not_confirm_the_next_command() {
+    let mut m = up_primary(&[A], Config::default());
+    m.submit(TAP_UP, Class::One, ms(1)).unwrap();
+    m.submit(TAP_DOWN, Class::One, ms(1)).unwrap();
+    drain(&mut m);
+    m.handle_timeout(ms(501));
+    drain(&mut m);
+    // The answer to the first transmission, 600 ms late.
+    m.handle_input(&[0xE5], ms(601));
+    let (tx, events) = drain(&mut m);
+    assert_eq!(acknowledged(&events), 1);
+    assert!(tx.is_empty(), "the second command waits for the answer to the repetition");
+    m.handle_input(&[0xE5], ms(1101));
+    let (tx, events) = drain(&mut m);
+    assert_eq!(acknowledged(&events), 0);
+    assert!(matches!(decode(&tx), Frame::Variable { user_data: TAP_DOWN, .. }), "sent once the late answer is gone");
+}
+
+#[test]
+fn a_late_poll_answer_is_delivered_once() {
+    let mut m = up_primary(&[A], Config::default());
+    m.handle_timeout(ms(100));
+    drain(&mut m);
+    m.handle_timeout(ms(600));
+    drain(&mut m);
+    let answer = secondary_frame(A, SecondaryFunction::UserData, false, false, ASDU);
+    m.handle_input(&answer, ms(700));
+    m.handle_input(&answer, ms(1200));
+    let (_, events) = drain(&mut m);
+    assert_eq!(events, [Event::Asdu { station: A, asdu: ASDU.to_vec() }]);
+}
+
+#[test]
+fn the_hold_after_a_lost_answer_ends_by_itself() {
+    let mut m = up_primary(&[A], Config::default());
+    m.submit(TAP_UP, Class::One, ms(1)).unwrap();
+    m.submit(TAP_DOWN, Class::One, ms(1)).unwrap();
+    drain(&mut m);
+    m.handle_timeout(ms(501));
+    drain(&mut m);
+    // Only the repetition is answered; nothing more will come.
+    m.handle_input(&[0xE5], ms(510));
+    m.handle_timeout(ms(1309));
+    assert!(drain(&mut m).0.is_empty());
+    m.handle_timeout(ms(1310)); // 510 + 500 between the sends + 300 inter-character timeout
+    assert!(matches!(decode(&drain(&mut m).0), Frame::Variable { user_data: TAP_DOWN, .. }));
+}
+
+#[test]
+fn a_link_with_a_round_trip_beyond_the_timeout_still_comes_up() {
+    let mut m = Cs101Link::primary(&[A], Config::default()).unwrap();
+    let mut s = Cs101Link::secondary(A, Config::default()).unwrap();
+    let mut wire: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    for t in (0..10_000).step_by(10) {
+        let (due, rest): (Vec<_>, Vec<_>) = wire.into_iter().partition(|(at, ..)| *at <= t);
+        wire = rest;
+        for (_, to_master, bytes) in due {
+            if to_master { &mut m } else { &mut s }.handle_input(&bytes, ms(t));
+        }
+        m.handle_timeout(ms(t));
+        for (link, to_master) in [(&mut m, false), (&mut s, true)] {
+            while let Some(o) = link.poll_output() {
+                if let Output::Transmit(bytes) = o {
+                    wire.push((t + 300, to_master, bytes));
+                }
+            }
+        }
+    }
+    assert!(m.is_up(A));
+}
+
+#[test]
+fn a_long_answer_on_a_slow_line_is_not_interrupted() {
+    let mut m = up_primary(&[A], Config::default());
+    m.handle_timeout(ms(100));
+    drain(&mut m);
+    let asdu = vec![0x0D; AddressWidth::One.max_user_data()];
+    let answer = secondary_frame(A, SecondaryFunction::UserData, false, false, &asdu);
+    // 1200 bit/s: a character every 9.17 ms, here in slices of eleven.
+    let mut t = 200;
+    for slice in answer.chunks(11) {
+        m.handle_timeout(ms(t));
+        m.handle_input(slice, ms(t));
+        t += 101;
+    }
+    assert!(t > 2500);
+    let (_, events) = drain(&mut m);
+    assert_eq!(events, [Event::Asdu { station: A, asdu }]);
+    assert_eq!(m.stats().retransmissions, 0);
+}
+
+#[test]
+fn a_frame_that_stops_half_way_does_not_stop_the_timeout() {
+    let mut m = up_primary(&[A], Config::default());
+    m.handle_timeout(ms(100));
+    drain(&mut m);
+    let answer = secondary_frame(A, SecondaryFunction::UserData, false, false, ASDU);
+    m.handle_input(&answer[..5], ms(590));
+    m.handle_timeout(ms(600));
+    assert_eq!(m.stats().retransmissions, 0);
+    m.handle_timeout(ms(890)); // the last octet + 300 ms
+    assert_eq!(m.stats().retransmissions, 1);
+}
+
+#[test]
+fn permanent_access_demand_does_not_starve_another_station() {
+    for function in [SecondaryFunction::NoData, SecondaryFunction::UserData] {
+        let mut m = up_primary(&[A, B], Config::default());
+        m.submit_to(B, TAP_UP, Class::One, ms(1)).unwrap();
+        m.handle_timeout(ms(100));
+        let mut exchanges_with_a = 0;
+        loop {
+            let (tx, _) = drain(&mut m);
+            match decode(&tx) {
+                Frame::Variable { address: B, .. } => break,
+                Frame::Fixed { address: A, .. } => {
+                    exchanges_with_a += 1;
+                    let data = if function == SecondaryFunction::UserData { ASDU } else { &[] };
+                    m.handle_input(&secondary_frame(A, function, true, false, data), ms(101));
+                }
+                _ => m.handle_input(&[0xE5], ms(101)),
+            }
+            assert!(exchanges_with_a <= 1, "{function:?}");
+        }
+    }
+}
+
+#[test]
+fn silent_stations_cost_one_timeout_per_reset_interval() {
+    let dead = [LinkAddress(10), LinkAddress(11), LinkAddress(12)];
+    let stations = [dead[0], dead[1], dead[2], A];
+    let mut m = Cs101Link::primary(&stations, Config::default()).unwrap();
+    let mut s = Cs101Link::secondary(A, Config::default()).unwrap();
+    let (mut last, mut worst) = (0, 0);
+    for t in (0..60_000).step_by(10) {
+        m.handle_timeout(ms(t));
+        loop {
+            let (tx, _) = drain(&mut m);
+            s.handle_input(&tx, ms(t));
+            let (answer, _) = drain(&mut s);
+            if answer.is_empty() {
+                break;
+            }
+            if s.is_up(A) {
+                worst = worst.max(t - last);
+                last = t;
+            }
+            m.handle_input(&answer, ms(t));
+        }
+    }
+    assert!(last > 59_000 && worst <= 2000, "last {last} ms, longest gap {worst} ms");
+}
+
+#[test]
+fn not_implemented_answers_keep_the_link_up() {
+    // Balanced: a peer without the test function.
+    let mut m = Cs101Link::balanced(Role::Controlling, A, A, Config::default()).unwrap();
+    m.handle_timeout(ms(0));
+    for function in [SecondaryFunction::LinkStatus, SecondaryFunction::Ack] {
+        drain(&mut m);
+        m.handle_input(&secondary_frame(A, function, false, false, &[]), ms(0));
+    }
+    drain(&mut m);
+    m.handle_timeout(ms(5000));
+    assert!(matches!(decode(&drain(&mut m).0), Frame::Fixed { control: Control::Primary { function: PrimaryFunction::TestLink, .. }, .. }));
+    m.handle_input(&secondary_frame(A, SecondaryFunction::NotImplemented, false, false, &[]), ms(5010));
+    m.handle_timeout(ms(9000));
+    assert!(m.is_up(A) && drain(&mut m).1.is_empty());
+    assert_eq!(m.stats().unexpected, 0);
+
+    // Unbalanced: a station without class 2 data is polled at the interval, not in a loop.
+    let mut m = up_primary(&[A], Config::default());
+    m.handle_timeout(ms(100));
+    drain(&mut m);
+    m.handle_input(&secondary_frame(A, SecondaryFunction::NotImplemented, false, false, &[]), ms(101));
+    assert!(m.is_up(A) && drain(&mut m).0.is_empty());
+}
+
+#[test]
+fn flow_control_is_probed_at_the_poll_interval() {
+    let mut m = Cs101Link::balanced(Role::Controlling, A, A, Config::default()).unwrap();
+    m.submit(TAP_UP, Class::One, ms(0)).unwrap();
+    m.submit(TAP_DOWN, Class::One, ms(0)).unwrap();
+    let mut probes = 0;
+    for t in 0..1000 {
+        m.handle_timeout(ms(t));
+        loop {
+            let (tx, _) = drain(&mut m);
+            let answer = match tx.first() {
+                None => break,
+                Some(0x68) => SecondaryFunction::Ack,
+                _ => match decode(&tx) {
+                    Frame::Fixed { control: Control::Primary { function: PrimaryFunction::RequestLinkStatus, .. }, .. } => {
+                        probes += 1;
+                        SecondaryFunction::LinkStatus
+                    }
+                    _ => SecondaryFunction::Ack,
+                },
+            };
+            m.handle_input(&secondary_frame(A, answer, false, true, &[]), ms(t));
+            assert!(probes < 100, "a busy loop at {t} ms");
+        }
+    }
+    assert!((2..=12).contains(&probes), "{probes} probes");
+}
+
+#[test]
+fn a_bit_rate_gives_timers_that_fit_it() {
+    for baud in [0, 300, 1200, 9600, 115_200, u32::MAX] {
+        assert!(Config::for_baud_rate(baud).validate().is_ok(), "{baud}");
+    }
+    assert_eq!(Config::for_baud_rate(1200).idle_gap, Duration::from_micros(27_500));
+    assert!(Config::for_baud_rate(300).response_timeout > Duration::from_secs(9));
+}
+
+#[test]
+fn a_status_answer_after_the_timeout_still_brings_a_shared_station_up() {
+    let mut m = Cs101Link::primary(&[A, B], Config::default()).unwrap();
+    m.handle_timeout(ms(0));
+    drain(&mut m);
+    m.handle_timeout(ms(500)); // A is given up, B is asked
+    drain(&mut m);
+    m.handle_input(&secondary_frame(A, SecondaryFunction::LinkStatus, false, false, &[]), ms(600));
+    m.handle_input(&secondary_frame(B, SecondaryFunction::LinkStatus, false, false, &[]), ms(610));
+    m.handle_input(&[0xE5], ms(620));
+    let (tx, events) = drain(&mut m);
+    assert_eq!(events, [Event::Started { station: B }]);
+    let reset = primary_frame(AddressWidth::One, A, PrimaryFunction::ResetRemoteLink, false, false, &[]);
+    assert!(tx.windows(reset.len()).any(|w| w == reset), "{tx:02x?}");
+}
+
+#[test]
+fn an_answer_after_giving_up_does_not_confirm_the_next_request() {
+    let config = Config { retries: 1, ..Config::default() };
+    let mut m = Cs101Link::primary(&[A, B], config).unwrap();
+    m.handle_timeout(ms(0));
+    drain(&mut m);
+    for (station, at) in [(A, 10), (B, 30)] {
+        m.handle_input(&secondary_frame(station, SecondaryFunction::LinkStatus, false, false, &[]), ms(at));
+        m.handle_input(&[0xE5], ms(at + 10));
+        drain(&mut m);
+    }
+    m.submit_to(B, &[0x2D, 1, 6, 1, 1, 0, 1], Class::One, ms(41)).unwrap();
+    let mut now = 41;
+    // A's poll is given up after one repetition.
+    while !drain(&mut m).1.contains(&Event::Stopped { station: A, reason: StopReason::NoResponse }) {
+        now += 10;
+        assert!(now < 5000, "A is never given up");
+        m.handle_timeout(ms(now));
+    }
+    m.handle_input(&[0xE5], ms(now + 5));
+    m.handle_input(&[0xE5], ms(now + 6));
+    let (_, events) = drain(&mut m);
+    assert_eq!(events, [], "a late answer was credited to B's user data");
 }

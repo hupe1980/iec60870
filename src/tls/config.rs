@@ -7,10 +7,11 @@ use std::string::{String, ToString};
 use std::sync::Arc;
 use std::vec::Vec;
 
+use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::{CipherSuite, ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
 
 use super::error::{SecurityEvent, TlsError};
@@ -37,7 +38,9 @@ fn provider() -> Result<Arc<CryptoProvider>, TlsError> {
     restrict(CryptoProvider::get_default().map(|p| CryptoProvider::clone(p)).or_else(fallback).ok_or(TlsError::NoCryptoProvider)?)
 }
 
-#[allow(unreachable_code)]
+// The application chose ring by enabling `tls-ring`; rustls deprecates it for having no
+// post-quantum key exchange, which the TLS documentation says.
+#[allow(unreachable_code, deprecated)]
 fn fallback() -> Option<CryptoProvider> {
     #[cfg(feature = "tls-aws-lc-rs")]
     return Some(rustls::crypto::aws_lc_rs::default_provider());
@@ -119,6 +122,10 @@ impl Pem<'_> {
         PrivateKeyDer::from_pem_slice(&self.bytes).map_err(|e| self.pem_error("private key", &e))
     }
 
+    fn crls(&self) -> Result<Vec<CertificateRevocationListDer<'static>>, TlsError> {
+        CertificateRevocationListDer::pem_slice_iter(&self.bytes).collect::<Result<_, _>>().map_err(|e| self.pem_error("trust anchors", &e))
+    }
+
     fn roots(&self) -> Result<Arc<RootCertStore>, TlsError> {
         let mut roots = RootCertStore::empty();
         for cert in self.certificates("trust anchors")? {
@@ -152,7 +159,12 @@ pub struct TlsClientConfig {
 
 impl TlsClientConfig {
     /// Reads the trust anchors (one or more CA certificates), the client's certificate chain
-    /// (end-entity first) and its private key (PKCS#8, PKCS#1 or SEC1) from PEM files. Each input must be a regular file of at most 1 MiB.
+    /// (end-entity first) and its private key (PKCS#8, PKCS#1 or SEC1) from PEM files. Each input must be a regular
+    /// file of at most 1 MiB.
+    ///
+    /// `X509 CRL` sections beside the trust anchors are enforced: a revoked certificate is
+    /// refused, and so is one whose issuer has no list among them. An expired list still counts.
+    /// They are read once; build a new configuration when a list is renewed.
     pub fn from_pem_files(ca: impl AsRef<Path>, cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<Self, TlsError> {
         // Arguments evaluate in order: a missing provider is reported before any file is read.
         Self::build(
@@ -169,16 +181,22 @@ impl TlsClientConfig {
     }
 
     fn build(provider: Arc<CryptoProvider>, ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let config = ClientConfig::builder_with_provider(provider)
+        let verifier = WebPkiServerVerifier::builder_with_provider(ca.roots()?, Arc::clone(&provider))
+            .with_crls(ca.crls()?)
+            .build()
+            .map_err(|e| TlsError::Config(e.to_string()))?;
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(PROTOCOL_VERSIONS)
             .map_err(|e| TlsError::Config(e.to_string()))?
-            .with_root_certificates(ca.roots()?)
+            .with_webpki_verifier(verifier)
             .with_client_auth_cert(cert.certificates("certificate chain")?, key.key()?)
             .map_err(|e| TlsError::Config(e.to_string()))?;
+        // A resumed session would skip the certificate and revocation checks.
+        config.resumption = Resumption::disabled();
         Ok(Self::from_rustls(Arc::new(config)))
     }
 
-    /// Uses a rustls configuration built by the application — for certificate pinning, CRLs,
+    /// Uses a rustls configuration built by the application — for certificate pinning
     /// or a hardware key. The crate adds nothing to it.
     pub fn from_rustls(config: Arc<ClientConfig>) -> Self {
         TlsClientConfig { config, on_event: None }
@@ -227,7 +245,12 @@ pub struct TlsServerConfig {
 
 impl TlsServerConfig {
     /// Reads the trust anchors for client certificates, the server's certificate chain
-    /// (end-entity first) and its private key from PEM files. Each input must be a regular file of at most 1 MiB.
+    /// (end-entity first) and its private key from PEM files. Each input must be a regular
+    /// file of at most 1 MiB.
+    ///
+    /// `X509 CRL` sections beside the trust anchors are enforced: a revoked certificate is
+    /// refused, and so is one whose issuer has no list among them. An expired list still counts.
+    /// They are read once; build a new configuration when a list is renewed.
     pub fn from_pem_files(ca: impl AsRef<Path>, cert: impl AsRef<Path>, key: impl AsRef<Path>) -> Result<Self, TlsError> {
         // Arguments evaluate in order: a missing provider is reported before any file is read.
         Self::build(
@@ -244,13 +267,19 @@ impl TlsServerConfig {
     }
 
     fn build(provider: Arc<CryptoProvider>, ca: &Pem<'_>, cert: &Pem<'_>, key: &Pem<'_>) -> Result<Self, TlsError> {
-        let verifier = WebPkiClientVerifier::builder_with_provider(ca.roots()?, Arc::clone(&provider)).build().map_err(|e| TlsError::Config(e.to_string()))?;
-        let config = ServerConfig::builder_with_provider(provider)
+        let verifier = WebPkiClientVerifier::builder_with_provider(ca.roots()?, Arc::clone(&provider))
+            .with_crls(ca.crls()?)
+            .build()
+            .map_err(|e| TlsError::Config(e.to_string()))?;
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(PROTOCOL_VERSIONS)
             .map_err(|e| TlsError::Config(e.to_string()))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(cert.certificates("certificate chain")?, key.key()?)
             .map_err(|e| TlsError::Config(e.to_string()))?;
+        // A resumed session would skip the certificate and revocation checks.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
         Ok(Self::from_rustls(Arc::new(config)))
     }
 

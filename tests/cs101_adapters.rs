@@ -57,8 +57,8 @@ fn unbalanced<T: Transport + Send + 'static>(master: T, outstation: T) {
     let s = s.join().unwrap();
     assert!(m.contains(&Event::Started { station: RTU }));
     assert!(s.contains(&Event::Started { station: RTU }));
-    assert!(m.contains(&Event::Acknowledged { station: RTU, class: Class::One, count: 1 }));
-    assert!(s.contains(&Event::Acknowledged { station: RTU, class: Class::Two, count: 1 }));
+    assert!(m.contains(&Event::Acknowledged { station: RTU, class: Class::One }));
+    assert!(s.contains(&Event::Acknowledged { station: RTU, class: Class::Two }));
 }
 
 fn balanced<T: Transport + Send + 'static>(a: T, b: T) {
@@ -150,4 +150,13 @@ fn unbalanced_under_tokio() {
         }
         assert_eq!(got.as_deref(), Some(EVENT));
     });
+}
+
+#[cfg(feature = "serial")]
+#[test]
+fn a_response_timeout_too_short_for_the_bit_rate_is_refused() {
+    let link = Cs101Link::primary(&[RTU], Config::default()).unwrap();
+    let error = iec60870::cs101::open_serial("/nonexistent", 1200, link).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("Config::for_baud_rate(1200)"), "{error}");
 }

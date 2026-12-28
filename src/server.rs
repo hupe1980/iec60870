@@ -7,10 +7,10 @@ use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant as StdInstant};
 use std::vec::Vec;
 
@@ -25,44 +25,51 @@ use crate::types::{CommonAddress, Ioa};
 
 const EVENT_QUEUE: usize = 1024;
 
+/// The octets one connection may leave unwritten. The window bounds the numbered frames; a peer
+/// that never reads could still ask for test confirmations without end.
+const WRITE_QUEUE: usize = 64 * 1024;
+
+/// The pause after a failed accept, which usually means no file descriptor is left.
+pub(crate) const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+
 /// Where a connection's octets go: a writer thread or task.
 pub(crate) trait ConnWriter: Send {
     /// Queues octets for the connection.
     fn send(&self, bytes: Vec<u8>);
-    /// Ends the connection (its reader stops too).
+    /// Writes what is queued, then ends the connection.
     fn close(&self);
+    /// Ends the connection at once.
+    fn abort(&self);
 }
 
-/// Redundancy groups by peer address.
-pub(crate) type Groups = Vec<(GroupId, Vec<IpAddr>)>;
+/// The certificate a TLS peer presented, already verified.
+#[derive(Default)]
+pub(crate) struct Certificate(#[cfg(feature = "tls")] pub(crate) Option<rustls::pki_types::CertificateDer<'static>>);
 
-/// Each connection's writer.
-pub(crate) type Writers = BTreeMap<ConnectionId, (SocketAddr, Box<dyn ConnWriter>)>;
-
-struct ThreadWriter {
-    tx: Sender<Vec<u8>>,
-    stream: TcpStream,
+/// A registered connection.
+pub(crate) struct Connection {
+    peer: SocketAddr,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    certificate: Certificate,
+    writer: Box<dyn ConnWriter>,
+    queued: Arc<AtomicUsize>,
 }
 
-impl ConnWriter for ThreadWriter {
+impl Connection {
     fn send(&self, bytes: Vec<u8>) {
-        let _ = self.tx.send(bytes);
+        if self.queued.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() > WRITE_QUEUE {
+            self.writer.abort(); // the reader ends and reports the disconnect
+        } else {
+            self.writer.send(bytes);
+        }
     }
-
-    fn close(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
-    }
-}
-
-std::thread_local! {
-    /// Set while this thread holds a server's state (and so may be inside a command handler).
-    static HOLDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// An update or termination made from inside a command handler, applied when it returns.
 pub(crate) enum Deferred {
     Update(CommonAddress, Ioa, Value, Option<Cp56Time2a>),
     Terminate(OperationId, bool),
+    Shutdown,
 }
 
 pub(crate) struct State {
@@ -81,30 +88,32 @@ impl State {
             self.events.pop_front()
         }
     }
-    /// Hands every output to `write` (per connection) and keeps the events and the deadline.
-    fn dispatch(&mut self, writers: &mut Writers) {
+    /// Hands every output to its connection and keeps the events and the deadline.
+    fn dispatch(&mut self, connections: &mut BTreeMap<ConnectionId, Connection>) {
         while let Some(output) = self.station.poll_output() {
             match output {
                 Output::Transmit { connection, bytes } => {
-                    if let Some((_, w)) = writers.get(&connection) {
-                        w.send(bytes);
+                    if let Some(c) = connections.get(&connection) {
+                        c.send(bytes);
                     }
                 }
                 Output::Deadline(at) => self.deadline = Some(at),
                 Output::Event(event) => {
                     let id = match &event {
-                        ServerEvent::CommandDecision { request, .. } | ServerEvent::CommandAbandoned { request } => Some(&request.connection),
+                        ServerEvent::CommandDecision { request, .. } | ServerEvent::CommandAbandoned { request } | ServerEvent::StaleCommand { request } => {
+                            Some(&request.connection)
+                        }
                         ServerEvent::Started(id)
                         | ServerEvent::Stopped(id)
                         | ServerEvent::Disconnected { connection: id, .. }
                         | ServerEvent::ClockSynchronized { connection: id, .. } => Some(id),
                         _ => None,
                     };
-                    let peer = id.and_then(|id| writers.get(id)).map(|(peer, _)| *peer);
+                    let peer = id.and_then(|id| connections.get(id)).map(|c| c.peer);
                     if let ServerEvent::Disconnected { connection, .. } = &event
-                        && let Some((_, w)) = writers.remove(connection)
+                        && let Some(c) = connections.remove(connection)
                     {
-                        w.close();
+                        c.writer.close();
                     }
                     if self.events.len() >= EVENT_QUEUE {
                         self.events.pop_front();
@@ -120,9 +129,17 @@ impl State {
 /// What a server's threads or tasks share.
 pub(crate) struct Shared {
     state: Mutex<State>,
-    pub(crate) writers: Mutex<Writers>,
+    connections: Mutex<BTreeMap<ConnectionId, Connection>>,
     deferred: Mutex<Vec<Deferred>>,
+    /// The thread that holds the state, and so may be inside a command handler, with the
+    /// station's time when it took it.
+    holder: Mutex<Option<(ThreadId, Cp56Time2a)>>,
     kinds: BTreeMap<(CommonAddress, Ioa), ValueKind>,
+    pub(crate) link: cs104::Config,
+    groups: Vec<(GroupId, Vec<IpAddr>)>,
+    limits: Limits,
+    open: Mutex<BTreeMap<IpAddr, usize>>,
+    refused: AtomicU64,
     pub(crate) timer: Condvar,
     pub(crate) events: Condvar,
     pub(crate) shutdown: AtomicBool,
@@ -132,73 +149,154 @@ pub(crate) struct Shared {
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
-impl Shared {
-    pub(crate) fn new(station: ControlledStation<Cs104Link>, local: SocketAddr, wake: Box<dyn Fn() + Send + Sync>) -> Self {
-        let kinds = station.database().kinds();
-        Shared {
-            state: Mutex::new(State { station, handler: Box::new(RefuseCommands), deadline: None, events: VecDeque::new(), dropped_events: 0 }),
-            writers: Mutex::new(BTreeMap::new()),
-            deferred: Mutex::new(Vec::new()),
-            kinds,
-            timer: Condvar::new(),
-            events: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-            epoch: StdInstant::now(),
-            local,
-            wake,
+/// The open connections a server allows.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    total: usize,
+    per_address: usize,
+}
+
+/// A connection's place within the limits, given back when dropped.
+pub(crate) struct Admission {
+    shared: Arc<Shared>,
+    address: IpAddr,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut open = lock(&self.shared.open);
+        if let Some(n) = open.get_mut(&self.address) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.address);
+            }
         }
     }
+}
 
+/// A connection attached to the station: detached when dropped, also by a panicking handler.
+pub(crate) struct Attached {
+    shared: Arc<Shared>,
+    id: ConnectionId,
+    queued: Arc<AtomicUsize>,
+    _admission: Admission,
+}
+
+impl Attached {
+    /// Octets the peer sent.
+    pub(crate) fn receive(&self, bytes: &[u8]) {
+        self.shared.with(|state, now| {
+            let State { station, handler, .. } = state;
+            station.handle_input(self.id, bytes, now, &mut **handler);
+        });
+    }
+
+    pub(crate) fn queued(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.queued)
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.shared.with(|state, now| state.station.handle_disconnect(self.id, now));
+    }
+}
+
+/// Marks the thread that holds the state; cleared on unwinding too.
+struct Holding<'a>(&'a Mutex<Option<(ThreadId, Cp56Time2a)>>);
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = None;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
     pub(crate) fn now(&self) -> Instant {
         Instant::from_nanos(u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX))
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.state)
     }
 
-    pub(crate) fn writers(&self) -> MutexGuard<'_, Writers> {
-        self.writers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The station's time if this thread holds the state: a handler is calling its own server.
+    fn in_handler(&self) -> Option<Cp56Time2a> {
+        let me = thread::current().id();
+        lock(&self.holder).filter(|(holder, _)| *holder == me).map(|(_, time)| time)
     }
 
-    pub(crate) fn peer(&self, id: ConnectionId) -> Option<SocketAddr> {
-        self.writers().get(&id).map(|(peer, _)| *peer)
+    /// A place for a connection from `peer`, unless the server is full.
+    pub(crate) fn admit(self: &Arc<Self>, peer: SocketAddr) -> Option<Admission> {
+        let address = peer.ip().to_canonical();
+        let mut open = lock(&self.open);
+        let here = open.get(&address).copied().unwrap_or(0);
+        if here >= self.limits.per_address || open.values().sum::<usize>() >= self.limits.total {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        open.insert(address, here + 1);
+        Some(Admission { shared: Arc::clone(self), address })
+    }
+
+    /// Attaches a connection to the station; `None` once the server is shut down.
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        admission: Admission,
+        peer: SocketAddr,
+        certificate: Certificate,
+        writer: impl ConnWriter + 'static,
+    ) -> Option<Attached> {
+        let group = self.groups.iter().find(|(_, peers)| peers.contains(&admission.address)).map_or(GroupId(0), |(g, _)| *g);
+        let link = Cs104Link::new(Role::Controlled, self.link).ok()?;
+        let queued = Arc::new(AtomicUsize::new(0));
+        let id = self.with(|state, now| {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
+            let id = state.station.attach(link, group);
+            lock(&self.connections).insert(id, Connection { peer, certificate, writer: Box::new(writer), queued: Arc::clone(&queued) });
+            state.station.handle_timeout(now);
+            Some(id)
+        })?;
+        Some(Attached { shared: Arc::clone(self), id, queued, _admission: admission })
     }
 
     /// Runs `f` on the state, applies the updates its handler made, then dispatches the outputs.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut State, Instant) -> R) -> R {
         let now = self.now();
         let mut state = self.lock();
-        HOLDING.set(true);
+        *lock(&self.holder) = Some((thread::current().id(), state.station.time()));
+        let holding = Holding(&self.holder);
         let r = f(&mut state, now);
-        HOLDING.set(false);
         // A deferred termination asks the handler for feedback, which may defer more.
         loop {
-            let deferred = std::mem::take(&mut *self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let deferred = std::mem::take(&mut *lock(&self.deferred));
             if deferred.is_empty() {
                 break;
             }
             let State { station, handler, .. } = &mut *state;
-            HOLDING.set(true);
             for deferred in deferred {
                 // Errors of deferred calls have no caller left to report to.
                 match deferred {
                     Deferred::Update(ca, ioa, value, Some(t)) => drop(station.update_at(ca, ioa, value, t)),
                     Deferred::Update(ca, ioa, value, None) => drop(station.update(ca, ioa, value)),
                     Deferred::Terminate(operation, success) => drop(station.terminate(operation, success, &mut **handler)),
+                    Deferred::Shutdown => close_all(station),
                 }
             }
-            HOLDING.set(false);
             station.handle_timeout(now);
         }
-        let mut writers = self.writers();
-        let had_events = state.events.len();
-        state.dispatch(&mut writers);
-        if state.events.len() != had_events || !state.events.is_empty() {
+        drop(holding);
+        state.dispatch(&mut lock(&self.connections));
+        if !state.events.is_empty() {
             self.events.notify_all();
         }
         self.timer.notify_all();
-        drop(writers);
         drop(state);
         (self.wake)();
         r
@@ -208,8 +306,8 @@ impl Shared {
     /// inside a command handler, else applied and sent at once.
     pub(crate) fn apply(&self, ca: CommonAddress, ioa: Ioa, value: Value, time: Option<Cp56Time2a>) -> Result<(), UpdateError> {
         check_kind(&self.kinds, ca, ioa, &value)?;
-        if HOLDING.get() {
-            self.defer(Deferred::Update(ca, ioa, value, time));
+        if self.in_handler().is_some() {
+            lock(&self.deferred).push(Deferred::Update(ca, ioa, value, time));
             return Ok(());
         }
         self.with(|state, now| {
@@ -225,8 +323,8 @@ impl Shared {
     /// A termination from a handle: deferred when called from inside a command handler (its
     /// error is then lost), else applied and sent at once.
     pub(crate) fn terminate(&self, operation: OperationId, success: bool) -> Result<(), TerminateError> {
-        if HOLDING.get() {
-            self.defer(Deferred::Terminate(operation, success));
+        if self.in_handler().is_some() {
+            lock(&self.deferred).push(Deferred::Terminate(operation, success));
             return Ok(());
         }
         self.with(|state, now| {
@@ -237,15 +335,58 @@ impl Shared {
         })
     }
 
-    fn defer(&self, deferred: Deferred) {
-        self.deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(deferred);
+    pub(crate) fn value(&self, ca: CommonAddress, ioa: Ioa) -> Option<Value> {
+        if self.in_handler().is_some() {
+            return None;
+        }
+        self.lock().station.database().value(ca, ioa)
     }
 
-    /// Closes every connection.
-    pub(crate) fn close_all(&self) {
-        for (_, (_, w)) in std::mem::take(&mut *self.writers()) {
-            w.close();
+    pub(crate) fn time(&self) -> Cp56Time2a {
+        self.in_handler().unwrap_or_else(|| self.lock().station.time())
+    }
+
+    /// The next event if there is one now.
+    pub(crate) fn try_event(&self) -> Option<(ServerEvent, Option<SocketAddr>)> {
+        if self.in_handler().is_some() {
+            return None;
         }
+        self.lock().pop_event()
+    }
+
+    pub(crate) fn peer(&self, id: ConnectionId) -> Option<SocketAddr> {
+        lock(&self.connections).get(&id).map(|c| c.peer)
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn peer_certificate(&self, id: ConnectionId) -> Option<rustls::pki_types::CertificateDer<'static>> {
+        lock(&self.connections).get(&id).and_then(|c| c.certificate.0.clone())
+    }
+
+    pub(crate) fn connections(&self) -> usize {
+        lock(&self.connections).len()
+    }
+
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Refuses new connections and closes every open one through the station, so that each is
+    /// reported.
+    pub(crate) fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if self.in_handler().is_some() {
+            lock(&self.deferred).push(Deferred::Shutdown);
+        } else {
+            self.with(|state, _| close_all(&mut state.station));
+        }
+    }
+}
+
+fn close_all(station: &mut ControlledStation<Cs104Link>) {
+    let open: Vec<_> = station.connections().collect();
+    for id in open {
+        station.close(id);
     }
 }
 
@@ -279,8 +420,6 @@ impl Shared {
 pub struct Server {
     listener: TcpListener,
     shared: Arc<Shared>,
-    link: cs104::Config,
-    groups: Vec<(GroupId, Vec<IpAddr>)>,
     #[cfg(feature = "tls")]
     tls: Option<crate::tls::TlsServerConfig>,
 }
@@ -311,6 +450,7 @@ pub struct ServerBuilder {
     config: ServerConfig,
     clock: BoxedClock,
     groups: Vec<Vec<IpAddr>>,
+    limits: Limits,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::tls::TlsServerConfig>,
 }
@@ -355,38 +495,71 @@ impl ServerBuilder {
     /// at a time is started. Connections from other addresses share the default group.
     #[must_use]
     pub fn group(mut self, peers: impl IntoIterator<Item = IpAddr>) -> Self {
-        self.groups.push(peers.into_iter().collect());
+        self.groups.push(peers.into_iter().map(|ip| ip.to_canonical()).collect());
+        self
+    }
+
+    /// The connections allowed at once, in total and from one address (default 256 and 64),
+    /// TLS handshakes in progress included. Further ones are closed at once and counted in
+    /// [`ServerHandle::refused_connections`].
+    ///
+    /// ```
+    /// # use iec60870::Server;
+    /// let builder = Server::builder().max_connections(32, 2);
+    /// ```
+    #[must_use]
+    pub fn max_connections(mut self, total: usize, per_address: usize) -> Self {
+        self.limits = Limits { total, per_address };
         self
     }
 
     /// Binds the listener.
     pub fn bind(self, addr: impl ToSocketAddrs, database: impl crate::station::PointSource + 'static) -> io::Result<Server> {
-        self.link.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(addr)?;
         let local = listener.local_addr()?;
         #[cfg(feature = "tls")]
         let tls = self.tls.clone();
-        let (link, station, groups) = self.into_station(database);
-        let shared = Arc::new(Shared::new(station, local, Box::new(|| {})));
         Ok(Server {
             listener,
-            shared,
-            link,
-            groups,
+            shared: self.into_shared(database, local, Box::new(|| {}))?,
             #[cfg(feature = "tls")]
             tls,
         })
     }
 
-    /// The station core with its redundancy groups, for the blocking and the async server.
-    pub(crate) fn into_station(self, database: impl crate::station::PointSource + 'static) -> (cs104::Config, ControlledStation<Cs104Link>, Groups) {
+    /// What the blocking and the async server share.
+    pub(crate) fn into_shared(
+        self,
+        database: impl crate::station::PointSource + 'static,
+        local: SocketAddr,
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Arc<Shared>> {
+        self.link.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut station = ControlledStation::new(database, self.config, self.clock);
         #[cfg(feature = "file-transfer")]
         {
             station.file_store = self.files;
         }
         let groups = self.groups.into_iter().map(|peers| (station.add_group(), peers)).collect();
-        (self.link, station, groups)
+        let kinds = station.database().kinds();
+        Ok(Arc::new(Shared {
+            state: Mutex::new(State { station, handler: Box::new(RefuseCommands), deadline: None, events: VecDeque::new(), dropped_events: 0 }),
+            connections: Mutex::new(BTreeMap::new()),
+            deferred: Mutex::new(Vec::new()),
+            holder: Mutex::new(None),
+            kinds,
+            link: self.link,
+            groups,
+            limits: self.limits,
+            open: Mutex::new(BTreeMap::new()),
+            refused: AtomicU64::new(0),
+            timer: Condvar::new(),
+            events: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            epoch: StdInstant::now(),
+            local,
+            wake,
+        }))
     }
 }
 
@@ -405,6 +578,7 @@ impl Server {
             config: ServerConfig::default(),
             clock: system_clock(),
             groups: Vec::new(),
+            limits: Limits { total: 256, per_address: 64 },
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -431,19 +605,14 @@ impl Server {
             if self.shared.shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = stream else { continue };
-            #[cfg(feature = "tls")]
-            if let Some(tls) = &self.tls {
-                // The handshake runs on the connection's own thread; a refusal is a security event.
-                let _ = self.serve_tls(stream, tls);
+            let Ok(stream) = stream else {
+                thread::sleep(ACCEPT_PAUSE);
                 continue;
-            }
-            if let Err(e) = self.serve(stream) {
-                // One failed connection does not stop the server.
-                let _ = e;
-            }
+            };
+            // One failed connection does not stop the server.
+            let _ = self.accept(stream);
         }
-        self.shared.timer.notify_all();
+        self.shared.stop();
         let _ = timer.join();
         Ok(())
     }
@@ -455,50 +624,88 @@ impl Server {
         Ok(handle)
     }
 
-    fn serve(&self, stream: TcpStream) -> io::Result<()> {
-        stream.set_nodelay(true)?;
+    /// Serves `stream` on a thread of its own, handshake included.
+    fn accept(&self, stream: TcpStream) -> io::Result<()> {
         let peer = stream.peer_addr()?;
-        let group = self.groups.iter().find(|(_, peers)| peers.contains(&peer.ip())).map_or(GroupId(0), |(g, _)| *g);
-        let link = Cs104Link::new(Role::Controlled, self.link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut reader = stream.try_clone()?;
-        let mut writer = stream.try_clone()?;
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let id = self.shared.with(|state, now| {
-            let id = state.station.attach(link, group);
-            state.station.handle_timeout(now);
-            id
-        });
-        self.shared.writers().insert(id, (peer, Box::new(ThreadWriter { tx, stream })));
-        let detach = |_: &io::Error| self.shared.with(|state, now| state.station.handle_disconnect(id, now));
-        thread::Builder::new()
-            .name("iec60870-write".into())
-            .spawn(move || {
-                for bytes in rx {
-                    if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
-                        let _ = writer.shutdown(Shutdown::Both);
-                        break;
-                    }
-                }
-            })
-            .inspect_err(&detach)?;
+        let Some(admission) = self.shared.admit(peer) else { return Ok(()) };
         let shared = Arc::clone(&self.shared);
-        thread::Builder::new()
-            .name("iec60870-read".into())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => shared.with(|state, now| {
-                            let State { station, handler, .. } = state;
-                            station.handle_input(id, buf.get(..n).unwrap_or_default(), now, &mut **handler);
-                        }),
-                    }
-                }
-                shared.with(|state, now| state.station.handle_disconnect(id, now));
+        #[cfg(feature = "tls")]
+        let tls = self.tls.clone();
+        thread::Builder::new().name("iec60870-conn".into()).spawn(move || {
+            stream.set_nodelay(true)?;
+            #[cfg(feature = "tls")]
+            if let Some(tls) = tls {
+                // A refused handshake was reported to the callback and closed; nothing is attached.
+                let stream = tls.accept(stream, shared.link.t0)?;
+                let certificate = Certificate(stream.peer_certificates().and_then(<[_]>::first).cloned());
+                let socket = stream.get_ref().try_clone()?;
+                let (reader, writer) = stream.split()?;
+                return serve(&shared, admission, peer, certificate, socket, reader, writer, crate::tls::TlsWriter::shutdown);
+            }
+            let (reader, writer) = (stream.try_clone()?, stream.try_clone()?);
+            serve(&shared, admission, peer, Certificate::default(), stream, reader, writer, |w| {
+                let _ = w.shutdown(Shutdown::Both);
             })
-            .inspect_err(detach)?;
+        })?;
         Ok(())
+    }
+}
+
+/// The writer thread of a connection; an empty buffer ends it.
+struct ThreadWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+    socket: TcpStream,
+}
+
+impl ConnWriter for ThreadWriter {
+    fn send(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(bytes);
+    }
+
+    fn close(&self) {
+        let _ = self.tx.send(Vec::new());
+    }
+
+    fn abort(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// Runs one connection until it ends: reads here, writes on a second thread. `finish` ends the
+/// stream after the last octets.
+#[allow(clippy::too_many_arguments)]
+fn serve<R: Read, W: Write + Send + 'static>(
+    shared: &Arc<Shared>,
+    admission: Admission,
+    peer: SocketAddr,
+    certificate: Certificate,
+    socket: TcpStream,
+    mut reader: R,
+    mut writer: W,
+    finish: fn(&mut W),
+) -> io::Result<()> {
+    // A peer that takes no octets for t1 is as dead as one that acknowledges none.
+    crate::driver::socket_timeout(socket.set_write_timeout(Some(shared.link.t1)))?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let Some(connection) = shared.attach(admission, peer, certificate, ThreadWriter { tx, socket: socket.try_clone()? }) else { return Ok(()) };
+    let queued = connection.queued();
+    let spawned = thread::Builder::new().name("iec60870-write".into()).spawn(move || {
+        for bytes in rx {
+            if bytes.is_empty() || writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                break;
+            }
+            queued.fetch_sub(bytes.len(), Ordering::Relaxed);
+        }
+        finish(&mut writer);
+        let _ = socket.shutdown(Shutdown::Both); // also ends the reader
+    });
+    spawned?;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(n) => connection.receive(buf.get(..n).unwrap_or_default()),
+        }
     }
 }
 
@@ -602,14 +809,15 @@ impl ServerHandle {
         self.shared.terminate(operation, success)
     }
 
-    /// The current value of a point.
+    /// The current value of a point; `None` for an unknown one, and always from inside a command
+    /// handler, which has the points as an argument.
     pub fn value(&self, ca: CommonAddress, ioa: Ioa) -> Option<Value> {
-        self.shared.lock().station.database().value(ca, ioa)
+        self.shared.value(ca, ioa)
     }
 
     /// The station's time (its clock, corrected by clock synchronisation).
     pub fn time(&self) -> Cp56Time2a {
-        self.shared.lock().station.time()
+        self.shared.time()
     }
 
     /// The next station event, waiting at most `max_wait`. The last 1024 are kept.
@@ -619,13 +827,19 @@ impl ServerHandle {
 
     /// Returns the event and its peer address captured before disconnection or queueing.
     pub fn next_event_with_peer(&self, max_wait: Duration) -> Option<(ServerEvent, Option<SocketAddr>)> {
-        let until = StdInstant::now() + max_wait;
+        let until = StdInstant::now().checked_add(max_wait);
+        if let Some(event) = self.shared.try_event() {
+            return Some(event);
+        }
+        if self.shared.in_handler().is_some() {
+            return None;
+        }
         let mut state = self.shared.lock();
         loop {
             if let Some(e) = state.pop_event() {
                 return Some(e);
             }
-            let left = until.saturating_duration_since(StdInstant::now());
+            let left = until.map_or(Duration::from_secs(3600), |at| at.saturating_duration_since(StdInstant::now()));
             if left.is_zero() {
                 return None;
             }
@@ -651,7 +865,20 @@ impl ServerHandle {
 
     /// The number of open connections.
     pub fn connections(&self) -> usize {
-        self.shared.lock().station.connections().count()
+        self.shared.connections()
+    }
+
+    /// The connections refused because the server was full; see
+    /// [`ServerBuilder::max_connections`].
+    pub fn refused_connections(&self) -> u64 {
+        self.shared.refused()
+    }
+
+    /// The certificate the peer of a TLS connection presented, verified against the trust
+    /// anchors, as DER. A command handler can use it to decide who may operate what.
+    #[cfg(feature = "tls")]
+    pub fn peer_certificate(&self, id: ConnectionId) -> Option<rustls::pki_types::CertificateDer<'static>> {
+        self.shared.peer_certificate(id)
     }
 
     /// The address the server listens on.
@@ -659,11 +886,10 @@ impl ServerHandle {
         self.shared.local
     }
 
-    /// Stops accepting, closes every connection and ends [`Server::run`].
+    /// Stops accepting, closes every connection and ends [`Server::run`]. The connections and
+    /// the commands still pending on them are reported as events.
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.close_all();
-        self.shared.timer.notify_all();
+        self.shared.stop();
         // Wake the accept loop.
         let mut wake = self.shared.local;
         if wake.ip().is_unspecified() {

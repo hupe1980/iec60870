@@ -45,7 +45,7 @@ const MIN_LENGTH: u8 = 4;
 const MAX_LENGTH: u8 = 253;
 
 /// A send or receive sequence number, N(S) or N(R): 15 bits, counted modulo 32768.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct SeqNo(u16);
 
 impl SeqNo {
@@ -272,13 +272,9 @@ impl<'a> Apdu<'a> {
     }
 
     /// The encoded length: 6 + the ASDU.
+    #[allow(clippy::len_without_is_empty)] // it never is
     pub const fn len(&self) -> usize {
         6 + self.asdu.len()
-    }
-
-    /// Always false: an APDU has at least six octets.
-    pub const fn is_empty(&self) -> bool {
-        false
     }
 
     /// Encodes into `out`, returning the octets written. Refuses an I-frame whose ASDU is

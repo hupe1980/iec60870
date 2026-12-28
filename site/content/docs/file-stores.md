@@ -1,12 +1,12 @@
 +++
-title = "Station files and downloads"
-description = "Publish a file catalog, list and download records from a remote station, and read local record data."
-weight = 5
+title = "IEC 104 file transfer"
+description = "Publish, list and download station files such as disturbance records over IEC 60870-5-104 and -101."
+weight = 6
 +++
 
 ## Identify a record
 
-A record has three identifiers: the station's common address, its information object address (IOA), and the IEC name of file (NOF). Two records can share an IOA. Use all three identifiers to read or remove one.
+A record has three identifiers: the station's common address, its information object address (IOA), and the IEC name of file (NOF). Two records can share an IOA. Use all three identifiers to open or remove one.
 
 Enable `file-transfer` for the `FileStore` trait and `MemoryFileStore`. The memory catalog works on embedded targets with an allocator.
 
@@ -20,12 +20,13 @@ let point = Ioa(30000);
 let name = FileName::DISTURBANCE_DATA;
 records.insert(station, point, name, [10, 20, 30]);
 
+let mut file = records.open(station, point, name).unwrap();
 let mut buf = [0; 2];
-assert_eq!(records.read(station, point, name, 1, &mut buf), Some(2));
+assert_eq!(file.content.read_at(1, &mut buf), Some(2));
 assert_eq!(buf, [20, 30]);
 ```
 
-`directory(station)` returns metadata in IOA and NOF order for the built-in stores. A read returns the number of bytes copied. With a nonempty buffer, zero means end of file. A missing or unreadable record returns `None`.
+`directory(station)` returns metadata in IOA and NOF order for the built-in stores. `open` returns `None` for a missing record. `read_at` returns the number of bytes copied, zero at the end of the file, and `None` if the record can no longer be read. The station keeps the opened record for one transfer, so replacing it in the catalog does not disturb a download.
 
 ## List records from a station
 
@@ -77,7 +78,7 @@ With the sans-I/O API, pass the download’s request ID and current time to `can
 
 ## Read from a host directory
 
-Enable `file-store-fs` to include the host filesystem adapter. It opens the configured directory once. A regular file named `30000.2` represents IOA 30000 and NOF 2. Use unsigned decimal components without leading zeros. Subdirectories, symlinks and unrelated filenames are ignored. The directory entry's timestamp comes from the file's modification time.
+Enable `file-store-fs` to include the host filesystem adapter. It opens the configured directory once. A regular file named `30000.2` represents IOA 30000 and NOF 2. Use unsigned decimal components without leading zeros. Subdirectories, symlinks and unrelated filenames are ignored. The directory entry's timestamp comes from the file's modification time. A file that is written to during its transfer fails that transfer; write a new file and rename it over the old one to avoid this.
 
 ```rust
 use iec60870::CommonAddress;

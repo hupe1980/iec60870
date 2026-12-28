@@ -223,7 +223,7 @@ impl Sim {
                 while self.conns[i].to_station.front().is_some_and(|(at, _)| *at <= self.now) {
                     let (_, b) = self.conns[i].to_station.pop_front().unwrap();
                     let id = self.conns[i].id;
-                    self.station.handle_input(id, &b, self.now, &mut station::RefuseCommands);
+                    self.station.handle_input(id, &b, self.now, &mut RefuseCommands);
                     moved = true;
                 }
                 while self.conns[i].to_master.front().is_some_and(|(at, _)| *at <= self.now) {

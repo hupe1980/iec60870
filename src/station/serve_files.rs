@@ -1,6 +1,6 @@
 //! File service state owned by one connection.
 use super::{Asdu, Cause, CommonAddress, ControlledStation, Cot, InformationObject, Instant, Ioa, Objects, Output, ServerEvent, StationLink, TypeId};
-use crate::station::{FileName, checksum};
+use crate::station::{FileName, OpenFile, checksum};
 use crate::types::{FileReady, LastSection, SectionReady, Segment};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ enum Phase {
     FileAck,
 }
 
+/// The progress of a transfer.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Transfer {
     ca: CommonAddress,
@@ -34,6 +35,7 @@ pub(super) struct Transfer {
 impl<L: StationLink> ControlledStation<L> {
     pub(super) fn end_file(&mut self, i: usize, outcome: super::super::TransferOutcome) {
         let Some(c) = self.connections.get_mut(i) else { return };
+        c.file = None;
         if let Some(t) = c.transfer.take() {
             self.out.push_back(Output::Event(ServerEvent::FileTransfer {
                 connection: c.id,
@@ -50,10 +52,11 @@ impl<L: StationLink> ControlledStation<L> {
         let ca = a.common_address;
         self.end_file(i, TransferOutcome::Superseded);
         let Some(store) = &self.file_store else { return };
-        let Some((selected, length)) = store.select(ca, ioa, FileName(name)) else {
+        let Some(file) = store.open(ca, ioa, FileName(name)) else {
             let known = self.database.has_common_address(ca) || !store.directory_with_limit(ca, 1).is_empty();
             return self.mirror(i, a, if known { Cause::UNKNOWN_IOA } else { Cause::UNKNOWN_COMMON_ADDRESS }, true);
         };
+        let OpenFile { name: selected, length, .. } = file;
         let cfg = self.config.files;
         let size = cfg.section_size.clamp(1, 0xff_ffff);
         let ok = length <= cfg.max_length.min(0xff_ffff)
@@ -62,6 +65,7 @@ impl<L: StationLink> ControlledStation<L> {
             && usize::from(self.config.profile.max_asdu_len) >= self.config.profile.header_len() + self.config.profile.ioa.octets() + 7;
         let ready = FileReady { name: selected.0, length: if ok { length } else { 0 }, qualifier: if ok { 0 } else { 128 } };
         if ok && let Some(c) = self.connections.get_mut(i) {
+            c.file = Some(file);
             c.transfer = Some(Transfer {
                 ca,
                 ioa,
@@ -171,7 +175,7 @@ impl<L: StationLink> ControlledStation<L> {
             Asdu::new(t.ca, t.cot, InformationObject::new(t.ioa, LastSection { name: t.name, section: t.section, qualifier: 3, checksum: t.sum }))
         } else {
             let mut data = alloc::vec![0;len.min(cap)];
-            let count = self.file_store.as_mut().and_then(|s| s.read(t.ca, t.ioa, FileName(t.name), t.offset, &mut data));
+            let count = self.connections.get_mut(i).and_then(|c| c.file.as_mut()).and_then(|f| f.content.read_at(t.offset, &mut data));
             let Some(n) = count.filter(|n| *n > 0 && *n <= data.len()) else {
                 self.reply(
                     i,

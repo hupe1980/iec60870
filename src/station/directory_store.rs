@@ -1,13 +1,15 @@
 //! Host filesystem record catalog.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{FileInfo, FileName, FileStatus, FileStore};
+use super::{FileContent, FileInfo, FileName, FileStatus, FileStore, OpenFile};
 use crate::{CommonAddress, Cp56Time2a, Ioa};
 
 /// Regular files in a single directory, listed in (IOA, name) order.
@@ -26,6 +28,15 @@ impl DirectoryFileStore {
     pub fn open(root: impl AsRef<Path>, common_address: CommonAddress) -> io::Result<Self> {
         Ok(Self { root: Dir::open_ambient_dir(root, cap_std::ambient_authority())?, common_address })
     }
+
+    fn open_regular(&self, ioa: Ioa, name: FileName) -> Option<OpenFile> {
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = self.root.open_with(std::format!("{}.{}", ioa.0, name.0), &options).ok()?.into_std();
+        let metadata = file.metadata().ok()?;
+        let content = Content { file, length: metadata.len(), modified: metadata.modified().ok() };
+        metadata.is_file().then(|| OpenFile { name, length: u32::try_from(metadata.len()).unwrap_or(u32::MAX), content: Box::new(content) })
+    }
 }
 
 fn parse_name(name: &str) -> Option<(Ioa, FileName)> {
@@ -39,26 +50,17 @@ fn parse_name(name: &str) -> Option<(Ioa, FileName)> {
 }
 
 impl FileStore for DirectoryFileStore {
-    fn select(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<(FileName, u32)> {
+    fn open(&self, ca: CommonAddress, ioa: Ioa, name: FileName) -> Option<OpenFile> {
         if ca != self.common_address || ioa.0 > 0xff_ffff {
             return None;
         }
-        let length = |name: FileName| {
-            let m = self.root.symlink_metadata(std::format!("{}.{}", ioa.0, name.0)).ok()?;
-            m.is_file().then(|| (name, u32::try_from(m.len()).unwrap_or(u32::MAX)))
-        };
         if name.0 != 0 {
-            return length(name);
+            return self.open_regular(ioa, name);
         }
-        self.root
-            .entries()
-            .ok()?
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let (address, n) = parse_name(e.file_name().to_str()?)?;
-                (address == ioa).then(|| length(n)).flatten()
-            })
-            .min_by_key(|(n, _)| *n)
+        let names = self.root.entries().ok()?.filter_map(Result::ok).filter_map(|e| parse_name(e.file_name().to_str()?));
+        let mut names: Vec<_> = names.filter(|(address, _)| *address == ioa).map(|(_, name)| name).collect();
+        names.sort_unstable();
+        names.into_iter().find_map(|name| self.open_regular(ioa, name))
     }
 
     fn directory_with_limit(&self, common_address: CommonAddress, limit: usize) -> Vec<FileInfo> {
@@ -89,23 +91,27 @@ impl FileStore for DirectoryFileStore {
         files.sort_unstable_by_key(|f| (f.ioa, f.name));
         files
     }
+}
 
-    fn read(&mut self, common_address: CommonAddress, ioa: Ioa, name: FileName, offset: u32, buf: &mut [u8]) -> Option<usize> {
-        if common_address != self.common_address || ioa.0 > 0xff_ffff {
-            return None;
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No).nonblock(true);
-        let mut file = self.root.open_with(std::format!("{}.{}", ioa.0, name.0), &options).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
-        loop {
-            match file.read(buf) {
+/// An open file, as it was when opened.
+struct Content {
+    file: File,
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileContent for Content {
+    /// `None` once the file was written to.
+    fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Option<usize> {
+        self.file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+        let n = loop {
+            match self.file.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                result => return result.ok(),
+                result => break result.ok()?,
             }
-        }
+        };
+        // Checked after the read, so octets of a newer version are never returned.
+        let now = self.file.metadata().ok()?;
+        (now.len() == self.length && now.modified().ok() == self.modified).then_some(n)
     }
 }

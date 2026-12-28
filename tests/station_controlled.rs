@@ -7,8 +7,11 @@ mod station_support;
 use std::time::Duration;
 
 use iec60870::prelude::*;
-use iec60870::station::{GroupId, MAX_PENDING_COMMANDS, OperationId, Parameter, ServerConfig, ServerEvent, TerminateError, UpdateError};
-use station_support::{BASE_MS, Rig, database, points};
+use iec60870::station::{
+    ConnectionId, GroupId, MAX_PENDING_COMMANDS, OperationId, Parameter, ParameterRequest, RefuseCommands, ServerConfig, ServerEvent, TerminateError,
+    UpdateError,
+};
+use station_support::{BASE_MS, Rig, clock, database, points};
 
 const CA: CommonAddress = CommonAddress(1);
 
@@ -87,7 +90,7 @@ fn an_execute_that_does_not_match_the_select_is_refused() {
     // Another type (the time-tagged form).
     rig.send(0, &act(5000, SingleCommand::new(true).select()));
     rig.take(0);
-    rig.send(0, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(5000), SingleCommand::new(true)).at(station_support::clock())));
+    rig.send(0, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(5000), SingleCommand::new(true)).at(clock())));
     assert_eq!(rig.causes(0), [(TypeId::C_SC_TA_1, ACTCON, true)]);
     assert!(rig.handler.executes.is_empty());
 }
@@ -188,10 +191,10 @@ fn bitstring_commands_are_direct() {
 fn every_handler_call_carries_its_context() {
     let mut rig = started();
     let mut a = act(5001, DoubleCommand::on());
-    a.cot = a.cot.with_originator(7).test();
+    a.cot = a.cot.with_originator(7);
     rig.send(0, &a);
     let r = rig.handler.executes[0];
-    assert_eq!((r.connection, r.common_address, r.ioa, r.originator, r.test, r.phase), (rig.masters[0].id, CA, Ioa(5001), 7, true, Phase::Execute));
+    assert_eq!((r.connection, r.common_address, r.ioa, r.originator, r.test, r.phase), (rig.masters[0].id, CA, Ioa(5001), 7, false, Phase::Execute));
     assert!(r.to_string().contains("originator 7"), "{r}");
     // The confirmation mirrors the originator.
     assert_eq!(rig.take(0)[0].cot.originator, 7);
@@ -318,14 +321,24 @@ fn a_pending_execute_is_abandoned_when_its_connection_closes_and_never_terminate
 
 #[test]
 fn a_connection_holds_at_most_max_pending_commands() {
-    let mut rig = pending_rig();
-    let ops: Vec<_> = (0..MAX_PENDING_COMMANDS).map(|_| execute_pending(&mut rig, 0)).collect();
-    assert!(rig.causes(0).iter().all(|c| *c == (TypeId::C_DC_NA_1, ACTCON, false)));
-    rig.send(0, &act(5001, DoubleCommand::on()));
-    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTCON, true)], "refused beyond the cap");
+    let mut db = database();
+    let points = 6000..=6000 + u32::try_from(MAX_PENDING_COMMANDS).unwrap();
+    for ioa in points.clone() {
+        db.command(CA, Ioa(ioa), CommandKind::Double).mode(CommandMode::Direct);
+    }
+    let mut rig = Rig::new(db, ServerConfig { end_of_initialization: None, ..ServerConfig::default() });
+    rig.handler.pending = true;
+    let m = rig.connect(GroupId(0));
+    rig.start(m);
+    for ioa in points {
+        rig.send(m, &act(ioa, DoubleCommand::on()));
+    }
+    let refused: Vec<_> = rig.causes(m).iter().map(|c| c.2).collect();
+    assert_eq!(refused.iter().position(|r| *r), Some(MAX_PENDING_COMMANDS), "refused beyond the cap");
     assert_eq!(rig.handler.executes.len(), MAX_PENDING_COMMANDS, "without asking the handler");
-    rig.station.terminate(ops[0], true, &mut rig.handler).unwrap();
-    execute_pending(&mut rig, 0);
+    let first = rig.handler.executes[0].operation;
+    rig.station.terminate(first, true, &mut rig.handler).unwrap();
+    rig.send(m, &act(6000, DoubleCommand::on()));
     assert_eq!(rig.handler.executes.len(), MAX_PENDING_COMMANDS + 1);
 }
 
@@ -333,10 +346,10 @@ fn a_connection_holds_at_most_max_pending_commands() {
 fn pending_outside_an_execute_is_a_refusal() {
     struct Pending;
     impl CommandHandler for Pending {
-        fn execute(&mut self, _: &CommandRequest) -> Decision {
+        fn execute(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Decision {
             Decision::Pending
         }
-        fn select(&mut self, _: &CommandRequest) -> Decision {
+        fn select(&mut self, _: &CommandRequest, _: &dyn PointSource) -> Decision {
             Decision::Pending
         }
         fn counter_interrogation(&mut self, _: CommonAddress, _: CounterInterrogation) -> Decision {
@@ -397,7 +410,7 @@ fn unknown_cause_is_cot_45() {
     let mut gi = act(0, Interrogation::STATION);
     gi.cot = Cot::REQUEST;
     rig.send(0, &gi);
-    let mut cs = Asdu::new(CA, Cot::SPONTANEOUS, InformationObject::new(Ioa(0), ClockSync).at(station_support::clock()));
+    let mut cs = Asdu::new(CA, Cot::SPONTANEOUS, InformationObject::new(Ioa(0), ClockSync).at(clock()));
     rig.send(0, &cs);
     cs.cot = Cot::ACTIVATION;
     let mut rd = Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(100), Read));
@@ -449,7 +462,7 @@ fn a_refused_clock_sync_is_negative_and_changes_nothing() {
     let t = Cp56Time2a::from_unix_millis(BASE_MS + 99_000).unwrap();
     rig.send(0, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(0), ClockSync).at(t)));
     assert_eq!(rig.causes(0), [(TypeId::C_CS_NA_1, ACTCON, true)]);
-    assert_eq!(rig.station.time(), station_support::clock());
+    assert_eq!(rig.station.time(), clock());
     rig.handler.refuse = false;
     rig.send(0, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(1), ClockSync).at(t)));
     assert_eq!(rig.causes(0), [(TypeId::C_CS_NA_1, 47, true)]);
@@ -460,7 +473,7 @@ fn a_refused_clock_sync_is_negative_and_changes_nothing() {
 #[test]
 fn test_command_107_is_mirrored() {
     let mut rig = started();
-    let t = station_support::clock();
+    let t = clock();
     let tc = Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(0), TestCounter(0x1234)).at(t));
     rig.send(0, &tc);
     let con = rig.take(0);
@@ -729,7 +742,7 @@ fn spontaneous_events_carry_the_clock_time_in_the_configured_format() {
     rig.tick();
     let r = rig.take(m);
     assert_eq!(r.iter().map(Asdu::type_id).collect::<Vec<_>>(), [TypeId::M_ME_TF_1, TypeId::M_ME_NB_1]);
-    assert_eq!(points(&r)[0].time, Some(iec60870::station::Timestamp::Cp56(station_support::clock())));
+    assert_eq!(points(&r)[0].time, Some(iec60870::station::Timestamp::Cp56(clock())));
     // Updates are checked against the point.
     assert!(rig.station.update(CA, Ioa(200), true).is_err());
     assert!(rig.station.update(CA, Ioa(999), true).is_err());
@@ -952,7 +965,7 @@ fn a_class_queued_link_acknowledges_per_class_and_unconfirmed_events_are_sent_ag
     db.insert(CA, Ioa(1), 0i16);
     db.insert(CA, Ioa(2), 0.0f32).cyclic(true).spontaneous(false);
     let config = ServerConfig { end_of_initialization: None, cyclic_period: Duration::from_secs(1), ..ServerConfig::default() };
-    let mut st: ControlledStation<PolledLink> = ControlledStation::new(db, config, station_support::clock);
+    let mut st: ControlledStation<PolledLink> = ControlledStation::new(db, config, clock);
     let wire = Wire::default();
     let id = st.attach(PolledLink(wire.clone()), GroupId(0));
     let mut handler = station_support::Recorder::default();
@@ -999,7 +1012,7 @@ fn malformed_clock_sync_preserves_last_accepted_offset() {
 fn station_clock_quality_and_calendar_limit_survive_applied_offset() {
     use std::sync::{Arc, Mutex};
     let mut rig = Rig::default_rig();
-    let base = station_support::clock();
+    let base = clock();
     let source = Arc::new(Mutex::new(base.with_invalid(true)));
     let reading = Arc::clone(&source);
     rig.station = iec60870::station::ControlledStation::new(database(), ServerConfig { end_of_initialization: None, ..ServerConfig::default() }, move || {
@@ -1040,4 +1053,154 @@ fn map_source_preserves_address_kind_and_current_reading() {
     rig.send(m, &Asdu::new(CA, Cot::REQUEST, InformationObject::new(Ioa(7), Read)));
     assert_eq!(points(&rig.take(m))[0].value, 21i16.into());
     assert_eq!(rig.station.database().value(CommonAddress(2), Ioa(7)), Some(false.into()));
+}
+
+// ---- commands that must not act ---------------------------------------------------------------
+
+fn test_bit(mut asdu: Asdu) -> Asdu {
+    asdu.cot.test = true;
+    asdu
+}
+
+#[test]
+fn a_test_request_is_confirmed_and_changes_nothing() {
+    let mut rig = started();
+    let later = Cp56Time2a::from_unix_millis(BASE_MS + 3_600_000).unwrap();
+    let requests = [
+        (act(5001, DoubleCommand::on()), 2),
+        (act(5000, SingleCommand::new(true).select()), 1),
+        (act(5000, SingleCommand::new(true)), 2),
+        (Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(0), ClockSync).at(later)), 1),
+        (act(0, ResetProcess::EVENT_BUFFER), 1),
+        (act(0, CounterInterrogation::GENERAL.with_freeze(CounterInterrogation::FREEZE_AND_RESET)), 2),
+        (act(200, ParameterFloat { value: 1.0, qualifier: ParameterQualifier::THRESHOLD }), 1),
+    ];
+    for (request, answers) in requests {
+        rig.send(0, &test_bit(request.clone()));
+        let got = rig.take(0);
+        assert_eq!(got.len(), answers, "{request}");
+        assert!(got.iter().all(|a| a.cot.test && !a.cot.negative && a.type_id() == request.type_id()), "{request}: {got:?}");
+    }
+    let h = &rig.handler;
+    assert!(h.executes.is_empty() && h.selects.is_empty() && h.clock_syncs.is_empty());
+    assert!(h.resets.is_empty() && h.counters.is_empty() && h.parameters.is_empty());
+    assert_eq!(rig.station.time(), clock());
+    assert_eq!(rig.station.database().value(CA, Ioa(300)), Some(Value::from(BinaryCounterReading::new(1000))));
+    assert!(rig.events.iter().any(|e| matches!(e, ServerEvent::CommandDecision { request, .. } if request.test)), "the application is told");
+}
+
+#[test]
+fn a_test_select_never_arms_or_disturbs_a_real_one() {
+    let mut rig = started();
+    rig.send(0, &test_bit(act(5000, SingleCommand::new(true).select())));
+    rig.send(0, &act(5000, SingleCommand::new(true)));
+    assert!(rig.take(0).last().unwrap().cot.negative, "a test select does not arm a real execute");
+    rig.send(0, &act(5000, SingleCommand::new(true).select()));
+    rig.send(0, &test_bit(act(5000, SingleCommand::new(true).select())));
+    rig.send(0, &test_bit(act(5000, SingleCommand::new(true))));
+    let refused: Vec<_> = rig.take(0).iter().map(|a| a.cot.negative).collect();
+    assert_eq!(refused, [false, true, true]);
+    rig.send(0, &act(5000, SingleCommand::new(true)));
+    assert_eq!(rig.handler.executes.len(), 1, "the real selection was kept");
+}
+
+#[test]
+fn a_command_outside_the_maximum_age_is_discarded_and_reported() {
+    let config = ServerConfig { end_of_initialization: None, max_command_age: Some(Duration::from_secs(5)), ..ServerConfig::default() };
+    let mut rig = Rig::new(database(), config);
+    let m = rig.connect(GroupId(0));
+    rig.start(m);
+    let at = |ms: i64| Cp56Time2a::from_unix_millis(BASE_MS.checked_add_signed(ms).unwrap()).unwrap();
+    let send = |rig: &mut Rig, tag| {
+        rig.send(m, &Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(5001), DoubleCommand::on()).at(tag)));
+        rig.take(m).len()
+    };
+    for stale in [at(-5001), at(5001), at(0).with_invalid(true)] {
+        assert_eq!(send(&mut rig, stale), 0, "{stale}");
+    }
+    assert!(rig.handler.executes.is_empty());
+    assert_eq!(rig.events.iter().filter(|e| matches!(e, ServerEvent::StaleCommand { request } if request.ioa == Ioa(5001))).count(), 3);
+    for fresh in [at(-5000), at(5000)] {
+        assert_eq!(send(&mut rig, fresh), 2, "{fresh}");
+    }
+    rig.send(m, &act(5001, DoubleCommand::on()));
+    assert_eq!(rig.handler.executes.len(), 3, "an untagged command has no age");
+}
+
+#[test]
+fn a_second_execute_waits_for_the_first_on_every_connection() {
+    let mut rig = pending_rig();
+    let op = execute_pending(&mut rig, 0);
+    rig.take(0);
+    let group = rig.station.add_group();
+    let other = rig.connect(group);
+    rig.start(other);
+    rig.take(other);
+    for m in [0, other] {
+        rig.send(m, &act(5001, DoubleCommand::off()));
+        assert_eq!(rig.causes(m), [(TypeId::C_DC_NA_1, ACTCON, true)]);
+    }
+    assert_eq!(rig.handler.executes.len(), 1);
+    rig.station.terminate(op, true, &mut rig.handler).unwrap();
+    rig.send(other, &act(5001, DoubleCommand::off()));
+    assert_eq!(rig.handler.executes.len(), 2);
+}
+
+#[test]
+fn stopping_data_transfer_ends_a_selection() {
+    let mut rig = started();
+    rig.send(0, &act(5000, SingleCommand::new(true).select()));
+    assert_eq!(rig.causes(0), [(TypeId::C_SC_NA_1, ACTCON, false)]);
+    rig.masters[0].link.stop(rig.now).unwrap();
+    rig.pump();
+    rig.start(0);
+    rig.send(0, &act(5000, SingleCommand::new(true)));
+    assert_eq!(rig.causes(0), [(TypeId::C_SC_NA_1, ACTCON, true)]);
+    assert!(rig.handler.executes.is_empty());
+}
+
+#[test]
+fn what_the_application_does_not_decide_is_refused() {
+    let request = ParameterRequest {
+        connection: ConnectionId(1),
+        common_address: CA,
+        ioa: Ioa(200),
+        parameter: Parameter::from(ParameterFloat { value: 1.0, qualifier: ParameterQualifier::THRESHOLD }),
+    };
+    let mut only_execute = |_: &CommandRequest| Decision::Accept;
+    for handler in [&mut only_execute as &mut dyn CommandHandler, &mut RefuseCommands] {
+        assert_eq!(handler.reset_process(CA, ResetProcess::EVENT_BUFFER), Decision::Refuse);
+        assert_eq!(handler.parameter(&request), Decision::Refuse);
+    }
+    assert_eq!(RefuseCommands.counter_interrogation(CA, CounterInterrogation::GENERAL), Decision::Accept);
+    let reset = CounterInterrogation::GENERAL.with_freeze(CounterInterrogation::FREEZE_AND_RESET);
+    assert_eq!(RefuseCommands.counter_interrogation(CA, reset), Decision::Refuse);
+}
+
+#[test]
+fn a_peer_that_only_asks_is_disconnected_and_the_others_keep_working() {
+    let mut rig = started();
+    let group = rig.station.add_group();
+    let other = rig.connect(group);
+    rig.start(other);
+    let id = rig.station.attach(iec60870::cs104::Cs104Link::controlled(), GroupId(0));
+    let read = act(100, Read);
+    let read = Asdu { cot: Cot::REQUEST, ..read }.to_vec(&rig.profile).unwrap();
+    // A raw peer: numbered requests, never an acknowledgment.
+    let mut sent = 0u16;
+    rig.station.handle_input(id, &[0x68, 4, 0x07, 0, 0, 0], rig.now, &mut rig.handler);
+    while rig.station.connections().any(|c| c == id) {
+        assert!(sent < 5000, "the reply queue is not bounded");
+        let mut frame = vec![0x68, u8::try_from(read.len() + 4).unwrap()];
+        frame.extend((sent << 1).to_le_bytes());
+        frame.extend([0, 0]);
+        frame.extend(&read);
+        rig.station.handle_input(id, &frame, rig.now, &mut rig.handler);
+        sent += 1;
+    }
+    assert!(sent > 1000, "{sent}");
+    rig.pump();
+    rig.take(other);
+    rig.send(other, &Asdu::new(CA, Cot::REQUEST, InformationObject::new(Ioa(100), Read)));
+    assert_eq!(rig.take(other).len(), 1);
 }

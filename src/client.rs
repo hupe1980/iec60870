@@ -6,7 +6,7 @@ mod tls;
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,24 +131,13 @@ impl ClientBuilder {
     /// handshake within t0). Data transfer is not started yet.
     pub fn connect(self, addr: impl ToSocketAddrs) -> Result<Client, Error> {
         let station = self.station()?;
-        let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
-        for addr in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, self.link.t0) {
-                Ok(stream) => {
-                    stream.set_nodelay(true)?;
-                    #[cfg(feature = "tls")]
-                    let stream = match &self.tls {
-                        Some((name, tls)) => ClientStream::Tls(Box::new(tls.connect(stream, name, self.link.t0)?)),
-                        None => ClientStream::Tcp(stream),
-                    };
-                    #[cfg(not(feature = "tls"))]
-                    let stream = ClientStream::Tcp(stream);
-                    return Ok(Client { driver: BlockingDriver::new(station, stream), backlog: Some(VecDeque::new()) });
-                }
-                Err(e) => last = e,
-            }
+        let stream = cs104::dial(addr, &self.link)?;
+        #[cfg(feature = "tls")]
+        if let Some((name, tls)) = &self.tls {
+            let stream = ClientStream::Tls(Box::new(tls.connect(stream, name, self.link.t0)?));
+            return Ok(Client { driver: BlockingDriver::new(station, stream), backlog: Some(VecDeque::new()) });
         }
-        Err(last.into())
+        Ok(Client { driver: BlockingDriver::new(station, ClientStream::Tcp(stream)), backlog: Some(VecDeque::new()) })
     }
 }
 

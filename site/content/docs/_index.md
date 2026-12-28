@@ -1,5 +1,5 @@
 +++
-title = "IEC 60870 documentation"
-description = "Start a local outstation, inspect traffic, or check the types and procedures your peer supports."
+title = "IEC 60870-5-101 and -104 documentation"
+description = "Guides for IEC 60870-5 clients, outstations, TLS, file transfer and the command line, with the interoperability statement."
 sort_by = "weight"
 +++

@@ -3,12 +3,20 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::missing_panics_doc)]
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose,
+    RevokedCertParams, SerialNumber, date_time_ymd,
+};
+
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// A certificate and its key, PEM.
 pub struct Identity {
     pub cert: String,
     pub key: String,
+    pub serial: SerialNumber,
 }
 
 /// A CA that issues identities.
@@ -36,9 +44,34 @@ impl Ca {
         params.distinguished_name.push(DnType::OrganizationName, "iec60870 tests");
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let serial = SerialNumber::from(NEXT_SERIAL.fetch_add(1, Ordering::Relaxed));
+        params.serial_number = Some(serial.clone());
         let key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
-        Identity { cert: cert.pem(), key: key.serialize_pem() }
+        Identity { cert: cert.pem(), key: key.serialize_pem(), serial }
+    }
+}
+
+impl Ca {
+    /// The CA's revocation list, PEM, naming `revoked`.
+    pub fn crl(&self, revoked: &[&Identity]) -> String {
+        let params = CertificateRevocationListParams {
+            this_update: date_time_ymd(2025, 1, 1),
+            next_update: date_time_ymd(2025, 2, 1), // expired on purpose: it still counts
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: revoked
+                .iter()
+                .map(|id| RevokedCertParams {
+                    serial_number: id.serial.clone(),
+                    revocation_time: date_time_ymd(2025, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+        params.signed_by(&self.issuer).unwrap().pem().unwrap()
     }
 }
 

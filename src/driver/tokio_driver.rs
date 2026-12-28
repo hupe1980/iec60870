@@ -13,6 +13,9 @@ use crate::time::Instant;
 
 const READ_BUF: usize = 4096;
 
+/// How long the last frames of a closed core may take.
+const LAST_WRITES: Duration = Duration::from_secs(1);
+
 /// Runs a [`Protocol`] over a Tokio byte stream (a `TcpStream`, a TLS stream, a duplex
 /// pipe), on Tokio's clock — so paused time in tests applies to the core's timers too.
 ///
@@ -103,14 +106,38 @@ impl<P: Protocol, T: AsyncRead + AsyncWrite + Unpin> TokioDriver<P, T> {
     pub async fn next_event(&mut self) -> io::Result<Option<P::Event>> {
         loop {
             self.collect();
-            if let Err(e) = self.write_pending().await {
-                self.disconnect();
-                return Err(e);
-            }
-            if self.protocol.is_closed() && !self.finished {
-                // The last frames are written; end the stream before reporting the close.
-                let _ = self.transport.shutdown().await;
-                self.finished = true;
+            if self.protocol.is_closed() {
+                if !self.finished {
+                    // Write the last frames and end the stream before reporting the close.
+                    let _ = tokio::time::timeout(LAST_WRITES, async {
+                        self.write_pending().await?;
+                        self.transport.shutdown().await
+                    })
+                    .await;
+                    self.pending.clear();
+                    self.finished = true;
+                }
+            } else if !self.pending.is_empty() {
+                // The core's timers run on while the peer takes no octets.
+                let wake = self.wake();
+                let written = tokio::select! {
+                    biased;
+                    written = self.write_pending() => Some(written),
+                    () = tokio::time::sleep_until(wake) => None,
+                };
+                match written {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        self.disconnect();
+                        return Err(e);
+                    }
+                    None => {
+                        self.deadline = None;
+                        let now = self.now();
+                        self.protocol.handle_timeout(now);
+                        continue;
+                    }
+                }
             }
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
@@ -124,10 +151,7 @@ impl<P: Protocol, T: AsyncRead + AsyncWrite + Unpin> TokioDriver<P, T> {
                 self.protocol.handle_timeout(now);
                 continue;
             }
-            let wake = match self.deadline {
-                Some(d) => self.epoch + d.since_epoch(),
-                None => TokioInstant::now() + Duration::from_secs(86_400),
-            };
+            let wake = self.wake();
             tokio::select! {
                 read = self.transport.read(&mut self.buf) => match read {
                     Ok(0) => {
@@ -149,6 +173,14 @@ impl<P: Protocol, T: AsyncRead + AsyncWrite + Unpin> TokioDriver<P, T> {
                     self.protocol.handle_timeout(now);
                 }
             }
+        }
+    }
+
+    /// When the core next wants the time.
+    fn wake(&self) -> TokioInstant {
+        match self.deadline {
+            Some(d) => self.epoch + d.since_epoch(),
+            None => TokioInstant::now() + Duration::from_secs(86_400),
         }
     }
 
@@ -177,9 +209,10 @@ impl<P: Protocol, T: AsyncRead + AsyncWrite + Unpin> TokioDriver<P, T> {
             }
             self.written += n;
         }
+        self.transport.flush().await?;
         self.pending.clear();
         self.written = 0;
-        self.transport.flush().await
+        Ok(())
     }
 
     fn disconnect(&mut self) {

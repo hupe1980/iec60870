@@ -135,11 +135,6 @@ impl TypeId {
     pub const fn is_standard(self) -> bool {
         TypeSet::STANDARD.contains(self)
     }
-
-    /// Whether `profile` permits this id.
-    pub const fn is_permitted_in(self, profile: &crate::asdu::Profile) -> bool {
-        profile.permits(self)
-    }
 }
 
 impl From<u8> for TypeId {

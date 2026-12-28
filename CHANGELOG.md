@@ -5,6 +5,47 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## 0.7.0 — 2026-12-28
+
+Replies matched exactly, commands never sent late, hostile peers contained.
+
+### Added
+
+- `ServerBuilder::max_connections(total, per_address)` (default 256 and 64) closes further connections before any handshake; `refused_connections()` on both server handles counts them.
+- `peer_certificate(ConnectionId)` on both server handles returns the verified certificate of a TLS peer, so a command handler can decide by identity.
+- `X509 CRL` sections beside the trust anchors in the PEM are enforced in both roles.
+- `ServerConfig::max_command_age` discards time-tagged commands that are too old or carry an invalid tag, and reports `ServerEvent::StaleCommand`. Off by default.
+- `Session` gains `test_command`, `reset_process`, `parameter`, `files` and `download`, and interrogates a configured station again when it reports its end of initialisation.
+- `AsyncServerHandle::next_event_with_peer`; `ControllingStation::dropped_asdus` counts ASDUs that do not decode.
+- `cs101::Config::for_baud_rate` derives the timeouts from the line speed.
+
+### Changed
+
+- **Breaking:** `CommandHandler::select`, `execute` and `feedback` receive the station's points, for interlocking.
+- **Breaking:** `reset_process` and `parameter` are refused unless the handler implements them. `RefuseCommands` also refuses to freeze or reset counters.
+- **Breaking:** `FileStore` has `open`, which returns an `OpenFile` that serves one transfer, instead of `select` and `read`. A file rewritten during its transfer fails the transfer instead of mixing two versions.
+- **Breaking:** the 101 `Acknowledged` event no longer carries a count.
+- **Breaking:** `cs101::Role` and `cs104::Role` are one type, as are `cs101::Class` and `station::Class`. `SeqNo` is no longer ordered, because it wraps. `Apdu::is_empty` and `TypeId::is_permitted_in` (use `Profile::permits`) are gone.
+- The prelude exports `Error` and `RefuseCommands`.
+- ⚠ Requests with the test bit are confirmed and never act.
+- ⚠ A second execute for a point with one pending is refused, and a selection ends when data transfer stops.
+- ⚠ TLS sessions are never resumed, so every connection checks the certificate.
+- A request that timed out in the queue is never sent; its error is `Error::Timeout(Awaiting::Transmission)`. After a command timed out unconfirmed, the same command is `Busy` until its late answer or one more confirmation timeout.
+- Each interrogation reply restarts the termination timeout.
+- A server's `value` and `next_event` return `None` inside its own command handler.
+
+### Fixed
+
+- The controlling station completed a request on any reply with the right type and address. It now compares the mirrored element, qualifier, originator and test bit, and accepts a termination only after the confirmation.
+- A `Session` sent requests whose caller had stopped waiting, and could lock up when the task that reads the events also awaited a request.
+- A peer that stops reading blocked a client without limit and grew a server's memory. Writes now end after t1, and a server connection with 64 KiB unwritten is closed.
+- A panicking command handler stopped its connection from being released; a handler that called `value` on its own server deadlocked.
+- `shutdown` reports every closed connection and abandoned command, and dropping `AsyncServer::run` closes its connections.
+- A failing `accept` no longer spins.
+- An IPv4 peer of a dual-stack listener matches its redundancy group.
+- The Tokio client gives each resolved address its own t0.
+- 101: a late answer no longer confirms the next request, a secondary that restarted gets repeated user data once, a slow answer is not cut off by the timeout, and one silent address does not starve the others.
+
 ## 0.6.0 — 2026-12-05
 
 Reconnects that spread out after a shared outage.

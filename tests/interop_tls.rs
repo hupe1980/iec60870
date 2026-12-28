@@ -58,11 +58,11 @@ fn start_server(cmd: &mut Process, image: &str) -> (u16, std::process::Child) {
     (docker::published_port(&name, 19998), child)
 }
 
-fn connect(port: u16, tls: &TlsClientConfig) -> Result<Client, iec60870::Error> {
+fn connect(port: u16, tls: &TlsClientConfig) -> Result<Client, Error> {
     let start = std::time::Instant::now();
     loop {
         match Client::connect_tls(("127.0.0.1", port), "localhost", tls) {
-            Err(iec60870::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused && start.elapsed() < std::time::Duration::from_secs(2) => {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused && start.elapsed() < std::time::Duration::from_secs(2) => {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
             result => return result,
@@ -78,14 +78,14 @@ fn tls12_profile_deviations(image: &str, pki: &Pki) {
         let (port, mut child) = start_server(&mut cmd, image);
         let connection = connect(port, &tls);
         if policy == "cbc" {
-            let Err(iec60870::Error::Io(e)) = connection else { panic!("expected TLS negotiation failure") };
+            let Err(Error::Io(e)) = connection else { panic!("expected TLS negotiation failure") };
             assert!(e.get_ref().and_then(|e| e.downcast_ref::<iec60870::tls::TlsError>()).is_some(), "{e}");
         } else {
             let mut client = connection.unwrap();
             client.start().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(1700));
             let result = client.read(CA, Ioa(200));
-            assert!(matches!(&result, Err(iec60870::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData), "{result:?}");
+            assert!(matches!(&result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData), "{result:?}");
         }
         assert!(child.wait().unwrap().success());
     }
