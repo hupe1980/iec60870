@@ -74,6 +74,7 @@ pub use directory_store::DirectoryFileStore;
 pub use file_store::{FileConfig, FileContent, FileError, FileInfo, FileName, FileStatus, FileStore, MemoryFileStore, OpenFile, TransferOutcome, checksum};
 mod error;
 mod link;
+mod linked;
 mod value;
 
 pub use command::{
@@ -85,4 +86,5 @@ pub use controlling::{ClientConfig, ControllingStation, Event, Progress, Request
 pub use database::{CommandOptions, Database, PointEntry, PointOptions, PointSource, UpdateError};
 pub use error::{Awaiting, Error};
 pub use link::{Class, LinkClosed, LinkError, LinkEvent, StationLink};
+pub use linked::LinkedStation;
 pub use value::{Point, TimeFormat, Timestamp, Value, ValueKind};

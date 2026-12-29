@@ -309,6 +309,10 @@ pub struct Cs101Link {
     closed: bool,
     peers: Vec<Peer>,
     cursor: usize,
+    /// The next peer that is down to look for, and the exchanges with the others since the last
+    /// one was.
+    probe_cursor: usize,
+    since_probe: usize,
     outstanding: Option<Outstanding>,
     quiet: Option<Quiet>,
     broadcasts: VecDeque<(Class, Vec<u8>)>,
@@ -331,6 +335,8 @@ impl Cs101Link {
             closed: false,
             peers,
             cursor: 0,
+            probe_cursor: 0,
+            since_probe: 0,
             outstanding: None,
             quiet: None,
             broadcasts: VecDeque::new(),
@@ -476,6 +482,14 @@ impl Cs101Link {
                 }
             }
         }
+        // What a secondary was polled for has left its queues.
+        let queues = self.secondary.iter_mut().flat_map(|s| s.queues.iter_mut());
+        for queue in queues {
+            if let Some(at) = queue.iter().position(|queued| queued == asdu) {
+                queue.remove(at);
+                return true;
+            }
+        }
         false
     }
 
@@ -572,7 +586,7 @@ impl Cs101Link {
 
     // ── queues ────────────────────────────────────────────────────────────────
 
-    fn default_station(&self) -> Result<LinkAddress, SubmitError> {
+    pub(super) fn default_station(&self) -> Result<LinkAddress, SubmitError> {
         match self.mode {
             Mode::Secondary => Ok(self.own),
             Mode::Balanced(_) | Mode::Primary => match self.peers.as_slice() {
@@ -639,7 +653,7 @@ impl Cs101Link {
                 if self.mode == Mode::Primary {
                     return bump(&mut self.stats.echoes);
                 }
-                self.on_request(function, fcb, fcv, address, user_data);
+                self.on_request(function, fcb, fcv, address, user_data, now);
             }
             Control::Secondary { acd, dfc, function, .. } => {
                 if self.mode == Mode::Secondary {
@@ -807,7 +821,9 @@ impl Cs101Link {
             return;
         }
         self.quiet = None;
-        while let Some((class, asdu)) = self.broadcasts.pop_front()
+        // One at a time, each with the time the longest request needs to leave the line: nobody
+        // answers a broadcast, so nothing else says when the line is free.
+        if let Some((class, asdu)) = self.broadcasts.pop_front()
             && let Some(broadcast) = self.config.address_width.broadcast()
         {
             let control = Control::Primary { dir: false, fcb: false, fcv: false, function: PrimaryFunction::UserDataNoReply };
@@ -815,19 +831,36 @@ impl Cs101Link {
                 self.transmit(&frame);
             }
             self.out.push_back(Output::Event(Event::Acknowledged { station: broadcast, class }));
+            self.quiet = Some(Quiet { answers: u8::MAX, until: now + self.config.response_timeout });
+            return;
         }
+        // Stations that are down cost a timeout each, so one is looked for only after every
+        // other had its turn, or while none has anything to do.
         let n = self.peers.len();
-        for step in 0..n {
-            let index = (self.cursor + step) % n;
-            if let Some((kind, function, fcv)) = self.next_action(index, now) {
+        let down = |p: &Peer| matches!(p.state, PeerState::Down { .. });
+        let up = self.peers.iter().filter(|p| !down(p)).count();
+        let next = |cursor: usize, probe: bool| {
+            (0..n).map(|step| (cursor + step) % n).find_map(|index| {
+                self.peers.get(index).filter(|p| down(p) == probe)?;
+                self.next_action(index, now).map(|action| (index, action))
+            })
+        };
+        let probe = next(self.probe_cursor, true);
+        let work = next(self.cursor, false);
+        let chosen = if self.since_probe >= up { probe.or(work) } else { work.or(probe) };
+        if let Some((index, (kind, function, fcv))) = chosen {
+            if probe.is_some_and(|(at, _)| at == index) {
+                self.probe_cursor = (index + 1) % n;
+                self.since_probe = 0;
+            } else {
                 self.cursor = (index + 1) % n;
-                let data = match kind {
-                    Kind::UserData(class) => self.peers.get(index).and_then(|p| p.queues.get(class.index())).and_then(VecDeque::front).cloned(),
-                    _ => None,
-                };
-                self.send(index, kind, function, fcv, data.as_deref().unwrap_or_default(), now);
-                return;
+                self.since_probe += 1;
             }
+            let data = match kind {
+                Kind::UserData(class) => self.peers.get(index).and_then(|p| p.queues.get(class.index())).and_then(VecDeque::front).cloned(),
+                _ => None,
+            };
+            self.send(index, kind, function, fcv, data.as_deref().unwrap_or_default(), now);
         }
     }
 
@@ -889,7 +922,7 @@ impl Cs101Link {
 
     // ── secondary half ────────────────────────────────────────────────────────
 
-    fn on_request(&mut self, function: PrimaryFunction, fcb: bool, fcv: bool, address: LinkAddress, data: Vec<u8>) {
+    fn on_request(&mut self, function: PrimaryFunction, fcb: bool, fcv: bool, address: LinkAddress, data: Vec<u8>, now: Instant) {
         let width = self.config.address_width;
         let broadcast = width.broadcast() == Some(address);
         if self.mode == Mode::Secondary && address != self.own && !broadcast {
@@ -911,7 +944,12 @@ impl Cs101Link {
             return;
         }
         let answer = match function {
+            // Only a link reset brings the link up; it is also when a balanced peer is back.
+            PrimaryFunction::ResetFcb if !fcv && !sec.reset_seen => Answer::Fixed(SecondaryFunction::NotFunctioning),
             PrimaryFunction::ResetRemoteLink | PrimaryFunction::ResetFcb if !fcv => {
+                if let Some(PeerState::Down { retry_at }) = self.peers.first_mut().map(|p| &mut p.state) {
+                    *retry_at = now;
+                }
                 sec.reset_seen = true;
                 sec.last_fcb = Some(false);
                 sec.last_response.clear();

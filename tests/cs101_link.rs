@@ -604,19 +604,20 @@ const TAP_DOWN: &[u8] = &[0x2F, 1, 6, 1, 2, 0, 1];
 fn up_primary(stations: &[LinkAddress], config: Config) -> Cs101Link {
     let mut m = Cs101Link::primary(stations, config).unwrap();
     m.handle_timeout(ms(0));
-    for _ in stations {
-        for function in [SecondaryFunction::LinkStatus, SecondaryFunction::Ack] {
-            let (tx, _) = drain(&mut m);
-            let Frame::Fixed { address, .. } = decode(&tx) else { panic!("{tx:02x?}") };
-            m.handle_input(&secondary_frame(address, function, false, false, &[]), ms(0));
-        }
-    }
-    for _ in stations {
+    loop {
         let (tx, _) = drain(&mut m);
-        let Frame::Fixed { address, .. } = decode(&tx) else { panic!("{tx:02x?}") };
-        m.handle_input(&secondary_frame(address, SecondaryFunction::NoData, false, false, &[]), ms(0));
+        if tx.is_empty() {
+            break;
+        }
+        let Frame::Fixed { address, control: Control::Primary { function, .. } } = decode(&tx) else { panic!("{tx:02x?}") };
+        let answer = match function {
+            PrimaryFunction::RequestLinkStatus => SecondaryFunction::LinkStatus,
+            PrimaryFunction::ResetRemoteLink => SecondaryFunction::Ack,
+            _ => SecondaryFunction::NoData,
+        };
+        m.handle_input(&secondary_frame(address, answer, false, false, &[]), ms(0));
     }
-    assert!(drain(&mut m).0.is_empty());
+    assert!(stations.iter().all(|s| m.is_up(*s)));
     m
 }
 
@@ -808,6 +809,70 @@ fn silent_stations_cost_one_timeout_per_reset_interval() {
         }
     }
     assert!(last > 59_000 && worst <= 2000, "last {last} ms, longest gap {worst} ms");
+}
+
+#[test]
+fn many_silent_stations_do_not_starve_a_live_one() {
+    // Asking all of them takes longer than the reset interval, so one is always due.
+    let mut stations: Vec<_> = (10..30).map(LinkAddress).collect();
+    stations.push(A);
+    let mut m = Cs101Link::primary(&stations, Config::default()).unwrap();
+    let mut s = Cs101Link::secondary(A, Config::default()).unwrap();
+    let (mut last, mut worst) = (None, 0);
+    for t in (0..60_000).step_by(10) {
+        m.handle_timeout(ms(t));
+        loop {
+            let (tx, _) = drain(&mut m);
+            s.handle_input(&tx, ms(t));
+            let (answer, _) = drain(&mut s);
+            if answer.is_empty() {
+                break;
+            }
+            if s.is_up(A) {
+                worst = worst.max(t - last.unwrap_or(t));
+                last = Some(t);
+            }
+            m.handle_input(&answer, ms(t));
+        }
+    }
+    assert!(last.unwrap() > 58_000 && worst <= 700, "last {last:?} ms, longest gap {worst} ms");
+}
+
+#[test]
+fn each_broadcast_gets_the_time_to_leave_the_line() {
+    let mut m = up_primary(&[A], Config::default());
+    for _ in 0..3 {
+        m.submit_to(LinkAddress(255), ASDU, Class::One, ms(1)).unwrap();
+    }
+    let mut sent = Vec::new();
+    for t in (0..3000).step_by(50) {
+        m.handle_timeout(ms(t.max(1)));
+        let (tx, _) = drain(&mut m);
+        if !tx.is_empty() {
+            sent.push((t, decode(&tx).to_vec(AddressWidth::One).unwrap() == tx && matches!(decode(&tx), Frame::Variable { .. })));
+        }
+        if sent.len() == 4 {
+            break;
+        }
+    }
+    // The first went out at once; the poll comes only after the last.
+    assert!(sent.iter().take(3).all(|(_, broadcast)| *broadcast) && !sent[3].1, "{sent:?}");
+    assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= 500), "{sent:?}");
+}
+
+#[test]
+fn only_a_link_reset_brings_a_secondary_up() {
+    let mut s = Cs101Link::secondary(A, Config::default()).unwrap();
+    let reset = |function| {
+        let control = Control::Primary { dir: false, fcb: false, fcv: false, function };
+        Frame::Fixed { control, address: A }.to_vec(AddressWidth::One).unwrap()
+    };
+    s.handle_input(&reset(PrimaryFunction::ResetFcb), ms(0));
+    let (tx, events) = drain(&mut s);
+    assert!(matches!(decode(&tx), Frame::Fixed { control: Control::Secondary { function: SecondaryFunction::NotFunctioning, .. }, .. }));
+    assert!(events.is_empty() && !s.is_up(A));
+    s.handle_input(&reset(PrimaryFunction::ResetRemoteLink), ms(1));
+    assert!(matches!(drain(&mut s).1[..], [Event::Started { .. }]) && s.is_up(A));
 }
 
 #[test]

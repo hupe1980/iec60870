@@ -31,4 +31,4 @@ For field-by-field checks of packed status, protection events, parameter activat
 
 ## Procedure coverage
 
-[Download the Markdown table](../../conformance.md). On a narrow screen, scroll the evidence table horizontally.
+[Download the Markdown table](../../conformance.md).

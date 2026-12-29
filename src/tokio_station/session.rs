@@ -14,13 +14,14 @@ use std::vec::Vec;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
+use crate::client::call::{Call, Procedure, Reply, Request, Taken};
 use crate::client::{ClientBuilder, disconnected};
 use crate::driver::TokioDriver;
-use crate::station::{Awaiting, Command, ControllingStation, Error, Event, Parameter, Point, Progress, RequestId};
+use crate::station::{Command, ControllingStation, Error, Event, Parameter, Point, Progress, RequestId};
 #[cfg(feature = "file-transfer")]
 use crate::station::{FileInfo, FileName};
 use crate::transport::BoxedAsyncStream;
-use crate::types::{Cause, CommonAddress, Cot, CounterInterrogation, Interrogation, Ioa, ResetProcess};
+use crate::types::{CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
 
 /// With requests under way the session reads on past a full event queue, to this many times its
 /// capacity: their answers come behind the events.
@@ -278,13 +279,14 @@ impl SessionBuilder {
 ///
 /// A request while the session is not connected fails at once with [`Error::NotStarted`];
 /// one in flight when the connection drops fails with the disconnect. Requests are never
-/// repeated on a later connection: a command is not idempotent. One whose future was dropped
-/// before the session got to it is not sent.
+/// repeated on a later connection: a command is not idempotent. Dropping a
+/// request's future gives it up: what has not left is not sent, a select or file transfer the
+/// outstation holds is deactivated. An execute that has left cannot be recalled.
 ///
 /// No event is dropped. While the event queue is full the session stops reading, so the
 /// outstation keeps its events. The task that reads the events may also await requests: their
 /// answers are read past the full queue. After 64 times the event capacity it gives up on the
-/// answers ([`Error::Timeout`]) and takes no request ([`Error::Busy`]) until events are read.
+/// answers ([`Error::Cancelled`]) and takes no request ([`Error::Busy`]) until events are read.
 ///
 /// A configured station that reports its end of initialisation is interrogated again.
 #[derive(Clone)]
@@ -312,8 +314,7 @@ impl Session {
 
     /// Group interrogation (group 1–16); resolves when it terminates.
     pub async fn interrogate_group(&self, ca: CommonAddress, group: u8) -> Result<(), Error> {
-        let qoi = Interrogation::group(group).ok_or(Error::InvalidArgument("interrogation groups are 1 to 16"))?;
-        self.done(Request::Interrogate(ca, qoi)).await
+        self.done(Request::group(ca, group)?).await
     }
 
     /// Counter interrogation; resolves when it terminates.
@@ -323,8 +324,7 @@ impl Session {
 
     /// Reads one point.
     pub async fn read(&self, ca: CommonAddress, ioa: Ioa) -> Result<Point, Error> {
-        let Reply::Point(point) = self.call(Request::Read(ca, ioa)).await? else { return Err(Error::Negative { cot: Cot::REQUEST }) };
-        Ok(point)
+        self.call(Request::Read(ca, ioa)).await?.point()
     }
 
     /// Clock synchronisation with the clock's time; resolves on the confirmation.
@@ -332,14 +332,26 @@ impl Session {
         self.done(Request::ClockSync(ca)).await
     }
 
-    /// A direct command; resolves on its termination.
+    /// Executes a command, direct or after its [`select`](Self::select); resolves on its
+    /// termination. [`Error::Timeout`] says how far it got.
     pub async fn command(&self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
-        self.done(Request::Command { ca, ioa, command: command.into(), select: false }).await
+        self.done(Request::Command(Procedure::Execute, ca, ioa, command.into())).await
     }
 
-    /// Select-before-operate; resolves on the execute's termination.
+    /// Select-before-operate in one go; resolves on the execute's termination.
     pub async fn select_and_execute(&self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
-        self.done(Request::Command { ca, ioa, command: command.into(), select: true }).await
+        self.done(Request::Command(Procedure::SelectAndExecute, ca, ioa, command.into())).await
+    }
+
+    /// Selects a command point; resolves on the confirmation. [`command`](Self::command) with
+    /// the same value then executes it, [`cancel_select`](Self::cancel_select) gives it up.
+    pub async fn select(&self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::Select, ca, ioa, command.into())).await
+    }
+
+    /// Gives up a [`select`](Self::select) of the same value; resolves on the confirmation.
+    pub async fn cancel_select(&self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::CancelSelect, ca, ioa, command.into())).await
     }
 
     /// The test command; resolves on the confirmation.
@@ -360,19 +372,13 @@ impl Session {
     /// The file directory of a station.
     #[cfg(feature = "file-transfer")]
     pub async fn files(&self, ca: CommonAddress) -> Result<Vec<FileInfo>, Error> {
-        match self.call(Request::Files(ca)).await? {
-            Reply::Files(files) => Ok(files),
-            _ => Err(Error::InvalidDirectory),
-        }
+        self.call(Request::Files(ca)).await?.files()
     }
 
     /// Downloads one file and returns its verified contents.
     #[cfg(feature = "file-transfer")]
     pub async fn download(&self, ca: CommonAddress, ioa: Ioa, name: impl Into<FileName>) -> Result<Vec<u8>, Error> {
-        match self.call(Request::Download(ca, ioa, name.into())).await? {
-            Reply::File(data) => Ok(data),
-            _ => Err(Error::InvalidArgument("missing file contents")),
-        }
+        self.call(Request::Download(ca, ioa, name.into())).await?.file()
     }
 
     /// Closes the connection and ends the session; the event stream then ends.
@@ -413,68 +419,14 @@ impl futures_core::Stream for SessionEvents {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Request {
-    Interrogate(CommonAddress, Interrogation),
-    Counter(CommonAddress, CounterInterrogation),
-    Read(CommonAddress, Ioa),
-    ClockSync(CommonAddress),
-    Command {
-        ca: CommonAddress,
-        ioa: Ioa,
-        command: Command,
-        select: bool,
-    },
-    Test(CommonAddress),
-    Reset(CommonAddress, ResetProcess),
-    Parameter(CommonAddress, Ioa, Parameter),
-    #[cfg(feature = "file-transfer")]
-    Files(CommonAddress),
-    #[cfg(feature = "file-transfer")]
-    Download(CommonAddress, Ioa, FileName),
-}
-
-impl Request {
-    fn issue(self, station: &mut ControllingStation<crate::cs104::Cs104Link>, now: crate::time::Instant) -> Result<RequestId, Error> {
-        match self {
-            Request::Interrogate(ca, qoi) => station.interrogate(ca, qoi, now),
-            Request::Counter(ca, qcc) => station.counter_interrogate(ca, qcc, now),
-            Request::Read(ca, ioa) => station.read(ca, ioa, now),
-            Request::ClockSync(ca) => station.clock_sync(ca, now),
-            Request::Command { ca, ioa, command, select: false } => station.command(ca, ioa, command, now),
-            Request::Command { ca, ioa, command, select: true } => station.select_and_execute(ca, ioa, command, now),
-            Request::Test(ca) => station.test_command(ca, now),
-            Request::Reset(ca, qrp) => station.reset_process(ca, qrp, now),
-            Request::Parameter(ca, ioa, parameter) => station.parameter(ca, ioa, parameter, now),
-            #[cfg(feature = "file-transfer")]
-            Request::Files(ca) => station.directory(ca, now),
-            #[cfg(feature = "file-transfer")]
-            Request::Download(ca, ioa, name) => station.download(ca, ioa, name, now),
-        }
-    }
-}
-
-/// What a request brought besides its completion.
-#[derive(Debug)]
-enum Reply {
-    Done,
-    Point(Point),
-    #[cfg(feature = "file-transfer")]
-    Files(Vec<FileInfo>),
-    #[cfg(feature = "file-transfer")]
-    File(Vec<u8>),
-}
-
 struct Op {
     request: Request,
     reply: oneshot::Sender<Result<Reply, Error>>,
 }
 
 struct InFlight {
-    id: RequestId,
-    request: Request,
+    call: Call,
     reply: oneshot::Sender<Result<Reply, Error>>,
-    result: Reply,
 }
 
 enum End {
@@ -668,14 +620,19 @@ impl Task {
         let end = loop {
             let overdrawn = self.events.waiting.len() >= self.cfg.capacity.saturating_mul(OVERDRAFT);
             if overdrawn {
-                for request in in_flight.drain(..) {
-                    let _ = request.reply.send(Err(Error::Timeout(Awaiting::Response)));
+                for request in &in_flight {
+                    driver.with(|s, now| s.cancel(request.call.id, now));
                 }
             }
             let read = self.events.waiting.is_empty() || !in_flight.is_empty();
             let wake = tokio::select! {
                 e = driver.next_event(), if read => Wake::Event(e),
                 op = self.ops.recv(), if self.ops_open => Wake::Op(op),
+                i = abandoned(&mut in_flight) => {
+                    let id = in_flight.swap_remove(i).call.id;
+                    driver.with(|s, now| s.cancel(id, now));
+                    continue;
+                }
                 () = next_tick(&mut tick) => Wake::Tick,
                 () = stopped(&mut self.stop) => Wake::Stop,
                 open = self.events.hand_over() => if open { continue } else { Wake::Stop },
@@ -694,7 +651,7 @@ impl Task {
                     let _ = op.reply.send(Err(Error::Busy));
                 }
                 Wake::Op(Some(op)) => match driver.with(|s, now| op.request.issue(s, now)) {
-                    Ok(id) => in_flight.push(InFlight { id, request: op.request, reply: op.reply, result: Reply::Done }),
+                    Ok(call) => in_flight.push(InFlight { call, reply: op.reply }),
                     Err(e) => {
                         let _ = op.reply.send(Err(e));
                     }
@@ -725,53 +682,47 @@ impl Task {
     }
 
     /// Resolves requests and forwards everything else.
-    fn route(&mut self, event: Event, in_flight: &mut Vec<InFlight>, automatic: &mut Vec<(RequestId, CommonAddress)>) {
-        let forward = match event {
-            Event::Request { id, progress } => {
-                let error = match progress {
-                    Progress::Completed => None,
-                    Progress::Failed(error) => Some(error),
-                    Progress::Selected | Progress::Confirmed => return,
-                };
-                if let Some(i) = automatic.iter().position(|(r, _)| *r == id) {
-                    let (_, common_address) = automatic.swap_remove(i);
-                    if let Some(error) = error {
-                        self.events.push(SessionEvent::InterrogationFailed { common_address, error });
+    fn route(&mut self, mut event: Event, in_flight: &mut Vec<InFlight>, automatic: &mut Vec<(RequestId, CommonAddress)>) {
+        if let Event::Request { id, .. } = event
+            && let Some(i) = automatic.iter().position(|(r, _)| *r == id)
+        {
+            let Event::Request { progress, .. } = event else { return };
+            let error = match progress {
+                Progress::Completed => None,
+                Progress::Failed(error) => Some(error),
+                Progress::Selected | Progress::Confirmed => return,
+            };
+            let (_, common_address) = automatic.swap_remove(i);
+            if let Some(error) = error {
+                self.events.push(SessionEvent::InterrogationFailed { common_address, error });
+            }
+            return;
+        }
+        // A point that answers a read goes to the stream like any other.
+        let point = if let Event::Point(point) = event { Some(point) } else { None };
+        for i in 0..in_flight.len() {
+            let Some(request) = in_flight.get_mut(i) else { break };
+            match request.call.take(event) {
+                Taken::Not(e) => event = e,
+                Taken::Part => match point {
+                    Some(point) => {
+                        event = Event::Point(point);
+                        break;
                     }
-                } else if let Some(i) = in_flight.iter().position(|r| r.id == id) {
-                    let request = in_flight.swap_remove(i);
-                    let _ = request.reply.send(error.map_or(Ok(request.result), Err));
+                    None => return,
+                },
+                Taken::End(result) => {
+                    let _ = in_flight.swap_remove(i).reply.send(result);
+                    return;
                 }
-                return;
             }
-            Event::Started => return,
-            Event::Point(point) => {
-                if point.cause.cause == Cause::REQUEST
-                    && let Some(r) =
-                        in_flight.iter_mut().find(|r| matches!(r.request, Request::Read(ca, ioa) if (ca, ioa) == (point.common_address, point.ioa)))
-                    && matches!(r.result, Reply::Done)
-                {
-                    r.result = Reply::Point(point);
-                }
-                Event::Point(point)
-            }
+        }
+        match event {
+            Event::Started | Event::Request { .. } => {}
             #[cfg(feature = "file-transfer")]
-            Event::Directory { id, files, .. } => {
-                if let Some(r) = in_flight.iter_mut().find(|r| r.id == id) {
-                    r.result = Reply::Files(files);
-                }
-                return;
-            }
-            #[cfg(feature = "file-transfer")]
-            Event::File { id, data, .. } => {
-                if let Some(r) = in_flight.iter_mut().find(|r| r.id == id) {
-                    r.result = Reply::File(data);
-                }
-                return;
-            }
-            other => other,
-        };
-        self.events.push(SessionEvent::Station(forward));
+            Event::Directory { .. } | Event::File { .. } => {}
+            event => self.events.push(SessionEvent::Station(event)),
+        }
     }
 
     /// Sends a station interrogation, unless one is still running: that one answers for both.
@@ -789,6 +740,15 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     if stop.wait_for(|s| *s).await.is_err() {
         core::future::pending::<()>().await;
     }
+}
+
+/// The index of a request nobody waits for any more.
+async fn abandoned(in_flight: &mut [InFlight]) -> usize {
+    core::future::poll_fn(|cx| match in_flight.iter_mut().position(|r| r.reply.poll_closed(cx).is_ready()) {
+        Some(i) => Poll::Ready(i),
+        None => Poll::Pending,
+    })
+    .await
 }
 
 async fn next_tick(tick: &mut Option<Interval>) {

@@ -352,7 +352,7 @@ fn station_client_and_server_over_tls_and_a_refused_client_never_reaches_the_han
     let points: Vec<_> =
         client.interrogate(CA).unwrap().map(Result::unwrap).filter_map(|e| if let Event::Point(p) = e { Some(p.ioa.0) } else { None }).collect();
     assert_eq!(points, [100, 200]);
-    client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().unwrap();
+    client.command(CA, Ioa(5000), Command::single(false)).unwrap();
     assert_eq!(*commands.lock().unwrap(), 1);
     assert_eq!(handle.connections(), 1);
     client.stop().unwrap();
@@ -390,7 +390,7 @@ async fn async_client_and_server_over_tls() {
         }
     }
     assert_eq!(points, 2);
-    client.command(CA, Ioa(5000), Command::single(true)).unwrap().wait().await.unwrap();
+    client.command(CA, Ioa(5000), Command::single(true)).await.unwrap();
     let anonymous = AsyncClient::connect_tls(addr, "localhost", &anonymous_client(&pki)).await;
     if let Ok(mut c) = anonymous {
         assert!(c.start().await.is_err());
@@ -460,6 +460,47 @@ fn a_revoked_certificate_is_refused_in_both_roles() {
 }
 
 #[test]
+fn a_renewed_revocation_list_applies_to_the_next_connection() {
+    let pki = Pki::new();
+    let server = Server::builder().tls(server_cfg(&pki)).bind("127.0.0.1:0", database()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
+    let connect = || Client::connect_tls(addr, "localhost", &client_cfg(&pki)).and_then(|mut c| c.start().map(|()| c));
+    let mut open = connect().unwrap();
+    let revoking = with_crl(&pki, &[&pki.client]);
+    handle.set_tls(TlsServerConfig::from_pem(revoking.as_bytes(), pki.server.cert.as_bytes(), pki.server.key.as_bytes()).unwrap());
+    assert!(connect().is_err(), "the certificate is revoked now");
+    open.test_command(CA).unwrap(); // an open connection goes on
+    handle.shutdown();
+}
+
+#[test]
+fn a_peer_that_trickles_a_record_does_not_hold_the_reader() {
+    let pki = Pki::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = server_cfg(&pki);
+    let accepting = thread::spawn(move || cs104::accept_tls(&listener, &server, quick()).unwrap());
+    let mut client = cs104::connect_tls(addr, "localhost", &client_cfg(&pki), quick()).unwrap();
+    let peer = accepting.join().unwrap();
+    let mut raw = peer.0.transport().get_ref().try_clone().unwrap();
+    let trickle = thread::spawn(move || {
+        // The header of a record of 256 octets, then one octet at a time.
+        for octet in [23, 3, 3, 1, 0].into_iter().chain([0; 40]) {
+            if raw.write_all(&[octet]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let started = Instant::now();
+    assert!(client.poll_event(Duration::from_millis(100)).unwrap().is_none());
+    assert!(started.elapsed() < Duration::from_millis(500), "the reader got its turn after {:?}", started.elapsed());
+    drop(client);
+    trickle.join().unwrap();
+}
+
+#[test]
 fn a_reconnection_is_a_full_handshake() {
     let pki = Pki::new();
     let server = Server::builder().tls(server_cfg(&pki)).bind("127.0.0.1:0", database()).unwrap();
@@ -508,7 +549,7 @@ async fn a_handler_learns_the_certificate_of_the_peer() {
     server.spawn(move |r: &CommandRequest| Decision::from(h.peer_certificate(r.connection).as_ref() == Some(&allowed))).unwrap();
     let mut client = AsyncClient::connect_tls(blocking.local_addr(), "localhost", &client_cfg(&pki)).await.unwrap();
     client.start().await.unwrap();
-    client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().await.unwrap();
+    client.command(CA, Ioa(5000), Command::single(false)).await.unwrap();
     blocking.shutdown();
 
     let server = Server::builder().tls(server_cfg(&pki)).bind_async("127.0.0.1:0", database()).await.unwrap();
@@ -517,6 +558,6 @@ async fn a_handler_learns_the_certificate_of_the_peer() {
     tokio::spawn(server.run(move |r: &CommandRequest| Decision::from(h.peer_certificate(r.connection).as_ref() == Some(&expected))));
     let mut client = AsyncClient::connect_tls(handle.local_addr(), "localhost", &client_cfg(&pki)).await.unwrap();
     client.start().await.unwrap();
-    client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().await.unwrap();
+    client.command(CA, Ioa(5000), Command::single(false)).await.unwrap();
     handle.shutdown();
 }

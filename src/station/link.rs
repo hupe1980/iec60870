@@ -94,9 +94,11 @@ impl core::error::Error for LinkClosed {}
 /// ```
 #[derive(Clone, Debug)]
 pub enum LinkEvent {
-    /// Data transfer started (104: STARTDT; 101: the link was reset).
+    /// Data transfer started (104: STARTDT; 101: the link was reset, which can happen again
+    /// without a [`Stopped`](Self::Stopped)).
     Started,
-    /// Data transfer stopped (104: STOPDT); the connection stays open.
+    /// Data transfer stopped (104: STOPDT; 101: the peer is lost); the connection stays open.
+    /// Nothing submitted is in transmission; the station withdraws what is queued.
     Stopped,
     /// An ASDU received, in order, exactly once.
     Asdu(Vec<u8>),
@@ -110,9 +112,9 @@ pub enum LinkEvent {
         count: u16,
     },
     /// The link gave up on the oldest ASDU submitted in `class` (or, with `None`, in
-    /// submission order): it may or may not have arrived. The controlled station sends the
-    /// events it carried again (at-least-once); a 104 link never reports this — it closes
-    /// the connection instead.
+    /// submission order): it may or may not have arrived. The controlled station sends it
+    /// again (at-least-once), before what it submitted later and can still withdraw. A 104 link
+    /// never reports this; it closes the connection instead.
     Unconfirmed {
         /// Which queue, or `None` for submission order.
         class: Option<Class>,
@@ -191,7 +193,8 @@ pub trait StationLink {
     fn is_closed(&self) -> bool;
     /// Whether data transfer is started.
     fn is_started(&self) -> bool;
-    /// Whether [`submit`](Self::submit) of an ASDU of `class` would be accepted now.
+    /// Whether the link wants another ASDU of `class` now. A link that queues says no before its
+    /// queue is full: what the station keeps, it can still send in a better order.
     fn can_send(&self, class: Class) -> bool;
     /// Sends `asdu` (or queues it, for a polled link), or refuses it — never drops it.
     fn submit(&mut self, asdu: &[u8], class: Class, now: Instant) -> Result<(), LinkError>;

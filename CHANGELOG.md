@@ -5,6 +5,43 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## 0.8.0 — 2026-12-29
+
+A failed command stays failed, an operator can select and then decide, and an outstation's last value is its latest.
+
+### Fixed
+
+- A command reported as timed out could still be sent if octets from the outstation were handled before the timer: a queued command, or the execute after a late select confirmation. Everything due is now served first ([#1](https://github.com/hupe1980/iec60870/issues/1)). 0.7.0 is affected.
+- ⚠ A cyclic or background value could arrive after a newer event of the same point. These values are now read when they are sent.
+- ⚠ A command's confirmation no longer waits behind the data of an interrogation.
+- ⚠ Resetting the event buffer cleared the events of every redundancy group. It clears the requester's, and the loss is reported.
+- ⚠ A request that carries the negative bit is refused instead of acted on.
+- A full event buffer on a silent 101 line dropped the newest event. The oldest goes.
+- A NaN set point matches its own select.
+- 101: silent addresses no longer slow the polling of live ones, a broadcast gets the time it needs to leave the line, and only a link reset brings a secondary up.
+- TLS: a peer that trickles a record no longer holds its reader.
+- A blocking server's `run` returns after its connections have written their last frames.
+
+### Added
+
+- `select` and `cancel_select` on `Client`, `AsyncClient`, `Session` and `ControllingStation`, so an operator can decide between select and execute.
+- `ControllingStation::cancel` gives up any request. Dropping the future of an `AsyncClient` or `Session` call does the same: what has not left is not sent, and ⚠ a selection the outstation holds is deactivated.
+- `LinkedStation`: an outstation with one link that `BlockingDriver` and `TokioDriver` run over a serial line. The site has a guide for IEC 101.
+- `set_tls` on both server handles puts renewed certificates and revocation lists into force without a restart.
+- `ServerEvent::FeedbackFailed`, `Error::Cancelled`, `Command::same_as`, `Cause::is_unknown`.
+- `with_station` on both clients reaches the station core, for every step of a command or an ASDU of your own.
+- The test suite replays the Industroyer2 captures published by ESET.
+
+### Changed
+
+- **Breaking:** `command` and `select_and_execute` on `Client` and `AsyncClient` run to completion and return `Result<(), Error>`. `CommandSteps` and `AsyncCommandSteps` are gone; use `with_station` to see each step.
+- **Breaking:** `ClientBuilder::backlog(n)` replaces `set_event_buffering`. It bounds the events kept while a call waits (default 65 536); `dropped_events()` counts the rest.
+- **Breaking:** `cancel` replaces `cancel_download`, and `Error::Cancelled` replaces `FileError::Cancelled`.
+- **Breaking:** `poll_event` returns an error once the connection is closed and every event read, so a polling loop ends.
+- ⚠ `CommandHandler::feedback` is sent as return information (cause 11) between confirmation and termination, not as a spontaneous event.
+- ⚠ An execute carries the time it is sent, not the time of its select.
+- A period of zero turns cyclic transmission or the background scan off.
+
 ## 0.7.0 — 2026-12-28
 
 Replies matched exactly, commands never sent late, hostile peers contained.

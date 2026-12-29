@@ -276,7 +276,7 @@ fn feedback_of_a_pending_execute_applies_at_its_termination() {
     let out = rig.take(0);
     assert_eq!(rig.station.database().value(CA, Ioa(101)), Some(Value::from(DoublePointValue::On)));
     assert!(out.iter().any(|a| a.cot.cause == Cause::ACTIVATION_TERMINATION && !a.cot.negative));
-    assert!(points(&out).iter().any(|p| p.ioa == Ioa(101) && p.cause.cause == Cause::SPONTANEOUS));
+    assert!(points(&out).iter().any(|p| p.ioa == Ioa(101) && p.cause.cause == Cause::RETURN_REMOTE));
     // A failed feedback turns the termination negative; a negative one asks no feedback.
     rig.handler.feedback = Some((Ioa(4242), Value::from(true)));
     let op = execute_pending(&mut rig, 0);
@@ -284,6 +284,123 @@ fn feedback_of_a_pending_execute_applies_at_its_termination() {
     assert!(matches!(rig.station.terminate(op, true, &mut rig.handler), Err(TerminateError::Feedback(UpdateError::UnknownPoint { .. }))));
     rig.tick();
     assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTTERM, true)]);
+}
+
+#[test]
+fn feedback_that_cannot_apply_turns_the_termination_negative_and_is_reported() {
+    let mut rig = started();
+    rig.handler.feedback = Some((Ioa(4242), Value::from(true)));
+    rig.send(0, &act(5001, DoubleCommand::on()));
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, ACTCON, false), (TypeId::C_DC_NA_1, ACTTERM, true)], "it was executed");
+    assert!(rig.events.iter().any(|e| matches!(e, ServerEvent::FeedbackFailed { error: UpdateError::UnknownPoint { .. }, .. })));
+}
+
+#[test]
+fn a_nan_set_point_matches_its_own_select() {
+    let mut rig = started();
+    let nan = SetpointFloat::new(f32::NAN);
+    rig.send(0, &act(5002, SetpointFloat { qualifier: nan.qualifier.select(), ..nan }));
+    rig.send(0, &act(5002, SetpointFloat::new(1.0)));
+    rig.take(0);
+    assert_eq!(rig.handler.executes.len(), usize::from(rig.handler.executes.iter().any(|r| r.command == Command::setpoint_float(1.0))));
+    rig.send(0, &act(5002, SetpointFloat { qualifier: nan.qualifier.select(), ..nan }));
+    rig.send(0, &act(5002, nan));
+    assert_eq!(rig.causes(0), [(TypeId::C_SE_NC_1, ACTCON, false), (TypeId::C_SE_NC_1, ACTCON, false), (TypeId::C_SE_NC_1, ACTTERM, false)]);
+}
+
+#[test]
+fn a_request_with_the_negative_bit_is_refused() {
+    let mut rig = started();
+    let mut request = act(5001, DoubleCommand::on());
+    request.cot = request.cot.negative();
+    rig.send(0, &request);
+    assert_eq!(rig.causes(0), [(TypeId::C_DC_NA_1, 45, true)]);
+    assert!(rig.handler.executes.is_empty());
+}
+
+#[test]
+fn a_confirmation_overtakes_the_data_of_an_interrogation() {
+    let mut db = Database::new();
+    for ioa in 0..4000 {
+        db.insert(CA, Ioa(ioa * 2 + 1), 0.0f32); // gaps: one object header each
+    }
+    db.command(CA, Ioa(9000), CommandKind::Single).mode(CommandMode::Direct);
+    let mut rig = Rig::new(db, ServerConfig { end_of_initialization: None, ..ServerConfig::default() });
+    let m = rig.connect_with(GroupId(0), iec60870::cs104::Config { k: 2, w: 1, ..iec60870::cs104::Config::default() });
+    rig.start(m);
+    let id = rig.masters[m].id;
+    let gi = Asdu::new(CA, Cot::ACTIVATION, InformationObject::new(Ioa(0), Interrogation::STATION)).to_vec(&rig.profile).unwrap();
+    let command = act(9000, SingleCommand::new(true)).to_vec(&rig.profile).unwrap();
+    rig.masters[m].link.submit(&gi, rig.now).unwrap();
+    rig.masters[m].link.submit(&command, rig.now).unwrap();
+    // Both arrive before the master acknowledges anything.
+    while let Some(o) = iec60870::driver::Protocol::poll_output(&mut rig.masters[m].link) {
+        if let iec60870::driver::Output::Transmit(bytes) = o {
+            rig.station.handle_input(id, &bytes, rig.now, &mut rig.handler);
+        }
+    }
+    rig.pump();
+    let types: Vec<_> = rig.take(m).iter().map(Asdu::type_id).collect();
+    let answer = types.iter().position(|t| *t == TypeId::C_SC_NA_1).unwrap();
+    assert!(answer <= 2, "the confirmation is ASDU {answer} of {}", types.len());
+}
+
+/// Every untagged value is at least as new as the events that arrived before it.
+fn assert_no_step_back(asdus: &[Asdu]) -> usize {
+    let (mut newest, mut scans) = (Value::from(0i16), 0);
+    let number = |v: Value| if let Value::Scaled(v) = v { v.value } else { panic!("{v:?}") };
+    for p in points(asdus) {
+        if p.cause.cause == Cause::SPONTANEOUS {
+            newest = p.value;
+        } else {
+            scans += 1;
+            assert!(number(p.value) >= number(newest), "{:?} after {newest:?}", p.value);
+        }
+    }
+    scans
+}
+
+#[test]
+fn a_cyclic_value_never_arrives_after_a_newer_event() {
+    let mut db = Database::new();
+    db.insert(CA, Ioa(1), 0i16).cyclic(true).background(true);
+    let config = ServerConfig {
+        cyclic_period: Duration::from_millis(300),
+        background_period: Some(Duration::from_millis(700)),
+        end_of_initialization: None,
+        ..ServerConfig::default()
+    };
+    let mut rig = Rig::new(db, config);
+    // The master acknowledges every 8th frame: the window is full now and then.
+    let m = rig.connect_with(GroupId(0), iec60870::cs104::Config { k: 8, ..iec60870::cs104::Config::default() });
+    rig.start(m);
+    for i in 1..400i16 {
+        // Bursts of changes, and a master slower than the station: scans wait while events come.
+        rig.now += Duration::from_millis(100);
+        if i % 30 < 10 {
+            rig.station.update(CA, Ioa(1), i).unwrap();
+        }
+        rig.station.handle_timeout(rig.now);
+        if i % 4 == 0 {
+            rig.pump();
+        }
+    }
+    rig.pump();
+    let scans = assert_no_step_back(&rig.take(m));
+    assert!(scans > 20, "{scans}");
+}
+
+#[test]
+fn a_period_of_zero_sends_nothing() {
+    let mut db = Database::new();
+    db.insert(CA, Ioa(1), true).cyclic(true);
+    let config =
+        ServerConfig { cyclic_period: Duration::ZERO, background_period: Some(Duration::ZERO), end_of_initialization: None, ..ServerConfig::default() };
+    let mut rig = Rig::new(db, config);
+    let m = rig.connect(GroupId(0));
+    rig.start(m);
+    rig.advance(Duration::from_secs(9));
+    assert!(rig.take(m).is_empty());
 }
 
 #[test]
@@ -529,6 +646,27 @@ fn reset_process_qrp_2_drops_unsent_events() {
     rig.tick();
     // Only what had already been sent is still owed; the rest was cleared.
     assert!(rig.station.pending_events(GroupId(0)) < before);
+}
+
+#[test]
+fn an_event_buffer_reset_clears_only_the_requesters_group_and_reports_the_loss() {
+    let mut rig = Rig::default_rig();
+    let other = rig.station.add_group();
+    let m = rig.connect(GroupId(0));
+    rig.start(m);
+    for i in 0..40 {
+        // Alternating types: one ASDU each, more than the window takes.
+        rig.station.update(CA, Ioa(200), i as f32).unwrap();
+        rig.station.update(CA, Ioa(100), i % 2 == 0).unwrap();
+    }
+    rig.send(m, &act(0, ResetProcess::EVENT_BUFFER));
+    rig.tick();
+    let arrived = points(&rig.take(m)).len();
+    let lost: usize = rig.events.iter().filter_map(|e| if let ServerEvent::EventsLost { group: GroupId(0), count } = e { Some(*count) } else { None }).sum();
+    assert!(lost > 0);
+    assert_eq!(arrived + lost, 80, "every event arrives or is reported");
+    assert_eq!(rig.station.pending_events(other), 80);
+    assert!(!rig.events.iter().any(|e| matches!(e, ServerEvent::EventsLost { group, .. } if *group == other)));
 }
 
 #[test]

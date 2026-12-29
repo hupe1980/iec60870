@@ -2,7 +2,7 @@
 
 A Rust library and CLI for IEC 60870-5-104 and -101 telecontrol. Build a SCADA client that reads and commands remote points, or an outstation that serves them, over TCP, mutual TLS or serial. Blocking, Tokio and `no_std`.
 
-[Getting started](https://hupe1980.github.io/iec60870/docs/getting-started/) · [Outstation](https://hupe1980.github.io/iec60870/docs/outstation/) · [API](https://docs.rs/iec60870) · [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) · [Interoperability statement](https://hupe1980.github.io/iec60870/docs/pics/)
+[Getting started](https://hupe1980.github.io/iec60870/docs/getting-started/) · [Outstation](https://hupe1980.github.io/iec60870/docs/outstation/) · [IEC 101](https://hupe1980.github.io/iec60870/docs/serial/) · [API](https://docs.rs/iec60870) · [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) · [Interoperability statement](https://hupe1980.github.io/iec60870/docs/pics/)
 
 ## Status
 
@@ -40,6 +40,8 @@ while let Some(event) = events.next().await {
 }
 ```
 
+`session.select_and_execute(ca, ioa, Command::single(true)).await?` returns once the outstation has terminated the command. If it fails, the error says whether the command never left or may have been executed.
+
 The session interrogates on every connect and reconnects with jittered backoff, so masters behind a restarted gateway spread out. Any clone of `session` can send reads and commands; `.listen()` instead of `.spawn()` gives a monitor that cannot. See [Stay connected with Tokio](https://hupe1980.github.io/iec60870/docs/getting-started/#stay-connected-with-tokio).
 
 ## Encode and decode a measurement
@@ -58,7 +60,7 @@ let decoded = Asdu::decode(&buf[..n], &Profile::IEC104)?;
 println!("{decoded}"); // M_ME_TF_1 (36) spontaneous (3), CA 1, 1 object, IOA 4001
 ```
 
-The codec preserves received values, including out-of-range time fields. Decode errors identify the field and octet offset. Encoding uses the caller’s buffer and checks the selected profile.
+Decode errors name the field and octet offset.
 
 ## Query the simulator
 
@@ -73,7 +75,7 @@ With the simulator running, open another terminal and run `iec60870 client 127.0
 | Feature | Capability |
 | --- | --- |
 | `std`, `cs104` (defaults) | System clock, IEC 104 link and blocking TCP stations |
-| `cs101` | Balanced and unbalanced FT 1.2 serial link state machines |
+| `cs101` | [IEC 101](https://hupe1980.github.io/iec60870/docs/serial/): balanced and unbalanced FT 1.2 links under the same stations |
 | `serial` | Blocking serial port adapter for IEC 101 |
 | `tokio` | Tokio clients, servers and the reconnecting `Session` |
 | `tls-aws-lc-rs` | IEC 104 with [mutual TLS](https://hupe1980.github.io/iec60870/docs/tls/), post-quantum key exchange first, FIPS with `rustls/fips` |
@@ -87,9 +89,9 @@ For bare metal, disable default features and enable the links you need. The [emb
 
 ## Development and verification
 
-Run `just` to list recipes. Use `just check` for formatting, Clippy and tests, `just docs` to build the all-features Rust API reference, and `just serve` to preview the Zola site in `site/`.
+Run `just` to list recipes. `just check` runs formatting, Clippy and tests; `just serve` previews the site.
 
-The [conformance report](https://hupe1980.github.io/iec60870/docs/conformance/) maps protocol procedures to tests and independent peers. Run `just interop` with Docker and tshark 4.6 or newer for peer and dissector checks. After an intentional behavior change, run `just refresh-conformance` and review the generated changes.
+The [conformance report](https://hupe1980.github.io/iec60870/docs/conformance/) maps protocol procedures to tests and independent peers. `just interop` runs the peer and dissector checks with Docker and tshark 4.6 or newer.
 
 ## License
 

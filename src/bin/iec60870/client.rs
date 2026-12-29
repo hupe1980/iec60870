@@ -235,7 +235,9 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
             cfg.files.max_length = limit;
         }
         cfg.time_tagged_commands = matches!(options.action, Action::Cmd { time: true, .. });
-        let builder = Client::builder().link(link).config(cfg).clock(options.tz.unwrap_or_default().clock(SystemClock));
+        // Only `watch` reads what is not part of an answer.
+        let backlog = if matches!(options.action, Action::Watch { .. }) { 65_536 } else { 1024 };
+        let builder = Client::builder().backlog(backlog).link(link).config(cfg).clock(options.tz.unwrap_or_default().clock(SystemClock));
         #[cfg(feature = "tls")]
         let connected = if let Some(tls) = &tls {
             let (host, _) = addr.rsplit_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing port"))?;
@@ -248,9 +250,6 @@ fn connect(options: &Options, profile: Profile) -> io::Result<Client> {
         let connected = builder.connect(address);
         match connected {
             Ok(mut c) => {
-                if matches!(options.action, Action::Files | Action::Get { .. }) {
-                    c.set_event_buffering(false);
-                }
                 c.start().map_err(|e| failure(&format!("outstation did not confirm STARTDT: {e}")))?;
                 return Ok(c);
             }
@@ -411,7 +410,9 @@ fn operate(o: &Options, profile: Profile, ioa: Ioa, command: Command, direct: bo
     writeln!(io::stderr().lock(), "iec60870: sending {type_id} {command} to CA {ca} IOA {ioa}, {procedure}")?;
     let mut c = connect(o, profile)?;
     let started = Instant::now();
-    let steps = if direct { c.command(ca, ioa, command) } else { c.select_and_execute(ca, ioa, command) };
+    let request = c.with_station(|s, now| if direct { s.command(ca, ioa, command, now) } else { s.select_and_execute(ca, ioa, command, now) });
+    let request = request.map_err(io::Error::other)?;
+    // The status is the command's own, whoever still reads the output.
     let mut report = |step: &str, cot: Option<Cot>| {
         let seconds = started.elapsed().as_secs_f64();
         if json_output {
@@ -419,26 +420,33 @@ fn operate(o: &Options, profile: Profile, ioa: Ioa, command: Command, direct: bo
             if let (Some(cot), Some(fields)) = (cot, row.as_object_mut()) {
                 fields.extend([("cause".into(), json!(cot.cause.value())), ("cause_name".into(), json!(cot.cause.name()))]);
             }
-            writeln!(out, "{row}")
+            let _ = writeln!(out, "{row}");
         } else {
             let cause = cot.map(|c| format!(" ({c})")).unwrap_or_default();
-            writeln!(out, "CA {ca} IOA {ioa} {command}: {step}{cause} after {seconds:.3} s")
+            let _ = writeln!(out, "CA {ca} IOA {ioa} {command}: {step}{cause} after {seconds:.3} s");
         }
     };
-    for step in steps.map_err(io::Error::other)? {
-        match step {
-            Ok(Progress::Selected) => report("selected", None)?,
-            Ok(Progress::Confirmed) => report("confirmed", None)?,
-            Ok(Progress::Completed) => report("terminated", None)?,
-            Ok(Progress::Failed(e)) | Err(e) => {
+    while let Some(event) = c.next_event().map_err(io::Error::other)? {
+        let Event::Request { id, progress } = event else { continue };
+        if id != request {
+            continue;
+        }
+        match progress {
+            Progress::Selected => report("selected", None),
+            Progress::Confirmed => report("confirmed", None),
+            Progress::Completed => {
+                report("terminated", None);
+                return Ok(true);
+            }
+            Progress::Failed(e) => {
                 if let Error::Negative { cot } = e {
-                    report("refused", Some(cot))?;
+                    report("refused", Some(cot));
                 }
                 return Err(io::Error::other(e));
             }
         }
     }
-    Ok(true)
+    Err(io::Error::other("the connection closed"))
 }
 struct WatchRow {
     point: Point,

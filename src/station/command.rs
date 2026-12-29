@@ -114,6 +114,15 @@ impl Command {
         }
     }
 
+    /// Whether both are the same on the wire. `==` compares floats by value, where a NaN never
+    /// matches its own select.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Command::Float(a), Command::Float(b)) => a.value.to_bits() == b.value.to_bits() && a.qualifier == b.qualifier,
+            _ => self == other,
+        }
+    }
+
     /// Whether S/E is set: the select of select-before-operate.
     pub const fn is_select(&self) -> bool {
         match self {
@@ -490,12 +499,12 @@ pub trait CommandHandler {
     fn execute(&mut self, request: &CommandRequest, points: &dyn super::PointSource) -> Decision;
 
     /// Optional monitored-point update in the same common address after a successful execute.
-    /// The station applies it before confirming and before processing the next command.
-    /// An unknown IOA or incompatible value makes the station refuse the command.
+    /// The station applies it before the termination and before processing the next command.
+    /// An unknown IOA or a value of another kind turns the termination negative, and is reported
+    /// as [`ServerEvent::FeedbackFailed`](super::ServerEvent::FeedbackFailed).
     ///
     /// For an execute answered [`Decision::Pending`] it is asked when the application
-    /// terminates the operation successfully, and a failed update turns the termination
-    /// negative.
+    /// terminates the operation successfully, which reports the failure to the application.
     fn feedback(&mut self, request: &CommandRequest, points: &dyn super::PointSource) -> Option<(Ioa, super::Value)> {
         let _ = (request, points);
         None

@@ -40,7 +40,7 @@ Append the CA's certificate revocation list to the trust anchor file:
 cat ca.pem ca-crl.pem > trust.pem
 ```
 
-Both roles then refuse a revoked peer, and a peer whose issuer has no list in the file. An expired list still counts, so a missed renewal does not cut off every station. Load a new configuration when a list is renewed. Sessions are never resumed, so every reconnection checks the certificate again.
+Both roles then refuse a revoked peer, and a peer whose issuer has no list in the file. An expired list still counts, so a missed renewal does not cut off every station. When a list or certificate is renewed, `handle.set_tls(config)` applies it to the connections accepted from then on, without a restart. Sessions are never resumed, so every reconnection checks the certificate again.
 
 ## Decide by identity
 

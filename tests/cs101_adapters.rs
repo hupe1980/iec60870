@@ -126,6 +126,48 @@ mod serial {
     }
 }
 
+/// Whole stations under the drivers, as they run on a serial line.
+#[test]
+fn stations_run_over_a_byte_stream() {
+    use iec60870::prelude::*;
+    use iec60870::station::{ClientConfig, ControllingStation, LinkedStation, ServerConfig, ServerEvent};
+
+    let ca = CommonAddress(1);
+    let (a, b) = tcp_pair();
+    let mut db = Database::new();
+    db.insert(ca, Ioa(100), false);
+    db.command(ca, Ioa(5000), CommandKind::Single);
+    let profile = Profile::IEC101;
+    let link = Cs101Link::secondary(RTU, config()).unwrap();
+    let handler = |r: &CommandRequest| Decision::from(r.ioa == Ioa(5000));
+    let station = LinkedStation::new(link, db, ServerConfig { profile, ..ServerConfig::default() }, SystemClock, handler);
+    let mut outstation = BlockingDriver::new(station, b);
+    outstation.with(|s, _| s.station_mut().update(ca, Ioa(100), true)).unwrap();
+    let serving = thread::spawn(move || {
+        let mut decided = 0;
+        while let Ok(Some(event)) = outstation.next_event() {
+            decided += usize::from(matches!(event, ServerEvent::CommandDecision { decision: Decision::Accept, .. }));
+        }
+        decided
+    });
+    let link = Cs101Link::primary(&[RTU], config()).unwrap();
+    let mut master = BlockingDriver::new(ControllingStation::new(link, ClientConfig { profile, ..ClientConfig::default() }, SystemClock), a);
+    master.with(ControllingStation::start).unwrap();
+    let (mut request, mut seen) = (None, false);
+    while let Some(event) = master.next_event().unwrap() {
+        match event {
+            Event::Started => request = Some(master.with(|s, now| s.select_and_execute(ca, Ioa(5000), Command::single(true), now)).unwrap()),
+            Event::Point(p) => seen |= p.ioa == Ioa(100) && p.value == true.into(),
+            Event::Request { id, progress: Progress::Completed } if Some(id) == request => break,
+            Event::Request { progress: Progress::Failed(e), .. } => panic!("{e}"),
+            _ => {}
+        }
+    }
+    assert!(seen, "the update made before the line came up");
+    drop(master);
+    assert_eq!(serving.join().unwrap(), 2, "the select and the execute");
+}
+
 #[cfg(feature = "tokio")]
 #[test]
 fn unbalanced_under_tokio() {

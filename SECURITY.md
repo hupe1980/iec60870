@@ -18,7 +18,7 @@ In scope, whatever a peer sends:
 
 - a panic, unbounded memory or a hang in the codec, the links, the stations or the runners;
 - one peer stopping a server from serving the others, below its connection limits;
-- a command that reaches the handler without the required select, or a request reported as done that the outstation did not confirm;
+- a command that reaches the handler without the required select, a command sent after it was reported as failed, or one reported as done that the outstation did not confirm;
 - a TLS connection accepted from a peer the trust anchors or revocation lists do not permit.
 
 Out of scope: IEC 62351-5 application authentication, which the crate does not implement; network floods; and a command from a peer your `CommandHandler` accepts.

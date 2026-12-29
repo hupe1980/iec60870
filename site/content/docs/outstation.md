@@ -23,7 +23,17 @@ let handle = Server::bind("0.0.0.0:2404", db)?
 handle.update(ca, Ioa(200), 22.0_f32)?; // sent as a spontaneous event
 ```
 
-`AsyncServer` offers the same over Tokio. Events are kept while no master is connected and until it acknowledges them. When the buffer overflows, `ServerEvent::EventsLost` reports how many were dropped.
+`AsyncServer` offers the same over Tokio. Events are kept while no master is connected and until it acknowledges them. When the buffer overflows (`ServerConfig::event_capacity`, default 1024), the oldest go and `ServerEvent::EventsLost` reports how many.
+
+Options on `db.insert(..)` say how a point is reported besides interrogation and change:
+
+```rust
+db.insert(ca, Ioa(201), 0i16).group(2);                             // also answers group interrogation 2
+db.insert(ca, Ioa(202), 50.0_f32).spontaneous(false).cyclic(true);  // every ServerConfig::cyclic_period only
+db.insert(ca, Ioa(300), BinaryCounterReading::new(0)).counter_group(1);
+```
+
+`handle.update_at(ca, ioa, value, time)` takes the time tag from the source of the event.
 
 ## Decide on commands
 
@@ -34,13 +44,15 @@ struct Bay;
 
 impl CommandHandler for Bay {
     fn execute(&mut self, request: &CommandRequest, points: &dyn PointSource) -> Decision {
-        let earthed = points.value(request.common_address, Ioa(100)) == Some(true.into());
-        Decision::from(!earthed)
+        // Refuses too if the point is missing or its value invalid.
+        Decision::from(points.value(request.common_address, Ioa(100)) == Some(false.into())) // earthing switch open
     }
 }
 ```
 
-With clocks synchronised, `ServerConfig { max_command_age: Some(Duration::from_secs(10)), .. }` discards time-tagged commands that are too old and reports them as `ServerEvent::StaleCommand`. Commands with the test bit are confirmed and never reach the handler.
+Points select-before-operate by default; `db.command(..).mode(CommandMode::Direct)` or `DirectOrSelect` changes that. A handler’s `feedback` names the point a successful command changed. The station updates it and reports it as return information (COT 11).
+
+With clocks synchronised, `ServerConfig { max_command_age: Some(Duration::from_secs(10)), .. }` discards time-tagged commands whose tag is invalid or lies more than 10 seconds from the station’s time, either way, and reports them as `ServerEvent::StaleCommand`. Commands without a time tag are not affected. Commands with the test bit are confirmed and never reach the handler.
 
 ## Long-running commands
 
@@ -64,6 +76,19 @@ for operation in operations {
 ```
 
 Each operation terminates once. If its connection closes first, the station emits `ServerEvent::CommandAbandoned`, and a later `terminate` fails with `TerminateError::Abandoned` without sending anything. A connection can have at most `MAX_PENDING_COMMANDS` (16) pending executes. The station refuses further executes on that connection without calling the handler.
+
+## Serve several masters
+
+Connections that share a redundancy group share one event buffer, and only one of them is started: starting a second closes the first. All connections share one group by default, which suits a master with a standby connection. Give independent masters a group each, or they take the station from each other:
+
+```rust
+let server = Server::builder()
+    .group(["10.0.0.1".parse()?, "10.0.0.2".parse()?]) // control centre A, two front ends
+    .group(["10.1.0.1".parse()?])                      // control centre B
+    .bind("0.0.0.0:2404", db)?;
+```
+
+Each group receives every event. `ServerEvent::SwitchedOver` reports a take-over.
 
 ## Limit connections
 
@@ -103,7 +128,7 @@ while let Some(event) = handle.next_event(Duration::from_millis(100)).await {
 
 ## Serve a point on an embedded board
 
-The embedded example registers temperature at common address 1, information object address 200. From the checkout, cross-compile the library and run the same station logic on your development machine.
+The stations need no `std`. From a checkout, cross-compile the temperature example and run the same logic on your machine.
 
 ```sh
 rustup target add thumbv7em-none-eabihf
@@ -111,4 +136,4 @@ cargo build --locked --manifest-path examples/embedded/Cargo.toml --target thumb
 cargo test --locked --manifest-path examples/embedded/Cargo.toml
 ```
 
-The host test starts data transfer, sends a read and verifies a 21.5 °C reply. In firmware, supply the allocator, panic handler, clock and transport. The board loop feeds received bytes to the station and drains its outputs. See `examples/embedded/README.md` in the checkout for the firmware integration steps.
+In firmware, supply the allocator, panic handler, clock and transport. The [embedded example](https://github.com/hupe1980/iec60870/blob/main/examples/embedded/README.md) lists the integration steps.

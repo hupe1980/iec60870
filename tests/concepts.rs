@@ -6,7 +6,7 @@
 //!
 //! Checks: `D`/`R` identifiers are numbered contiguously from 1, every citation resolves,
 //! every relative link between the documents resolves, the counts the prose states agree
-//! with the entries there are, and every open roadmap item names exactly one feature
+//! with the entries there are, every item mentioned is open, and every open roadmap item names exactly one feature
 //! specification under `specs/` while every specification there is named by exactly one item.
 //!
 //! One check needs no notes and so is the one CI sees: nothing published — `src/`, `tests/`,
@@ -178,6 +178,22 @@ fn stated_counts_match() {
             t.contains(&format!("{word} things")) || t.contains(&format!("{word} of them")),
             "{file}: the prose should state `{word} things …` or `{word} of them` for {n} entries"
         );
+    }
+}
+
+/// An anchor names an open item. One that shipped has left the roadmap, and a mention of it
+/// tells the reader to look for something that is not there.
+#[test]
+fn mentioned_roadmap_items_are_open() {
+    let Some(dir) = concepts() else { return };
+    let pages = pages(&dir);
+    let roadmap = pages.iter().find(|(n, _)| n == "ROADMAP.md").map(|(_, t)| t).expect("ROADMAP.md");
+    let open: BTreeSet<&str> = roadmap.lines().filter_map(|l| l.strip_prefix("### `#")?.split('`').next()).collect();
+    for (name, t) in &pages {
+        for mention in t.split("`#").skip(1).filter_map(|rest| rest.split('`').next()) {
+            let is_anchor = !mention.is_empty() && mention.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            assert!(!is_anchor || mention == "anchor" || open.contains(mention), "{name} mentions `#{mention}`, which is no open item");
+        }
     }
 }
 

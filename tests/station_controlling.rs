@@ -334,6 +334,151 @@ fn a_command_that_never_left_is_never_sent_and_says_so() {
 }
 
 #[test]
+fn an_acknowledgment_after_the_deadline_sends_only_what_is_still_due() {
+    let mut r = MasterRig::new(ClientConfig { confirmation_timeout: Duration::from_secs(5), ..ClientConfig::default() });
+    for ioa in 0..12 {
+        r.master.read(CA, Ioa(ioa), r.now).unwrap();
+    }
+    let expired = r.master.command(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    let due = r.now + Duration::from_secs(5);
+    r.now += Duration::from_secs(1);
+    let next = r.master.command(CA, Ioa(5001), Command::single(true), r.now).unwrap();
+    // The acknowledgment that frees the window arrives exactly at the first command's deadline,
+    // and no timer has run.
+    r.now = due;
+    r.pump();
+    assert_eq!(r.progress(expired), ["Failed(timed out awaiting transmission; it was not sent)"]);
+    let commands: Vec<_> = r.received.iter().filter(|a| a.type_id() == TypeId::C_SC_NA_1).map(|a| a.objects.ioa(0)).collect();
+    assert_eq!(commands, [Some(Ioa(5001))], "the next command goes, the expired one does not");
+    assert!(r.master.is_pending(next));
+}
+
+#[test]
+fn a_select_confirmed_after_its_deadline_is_not_executed() {
+    for late in [5, 6] {
+        let mut r = MasterRig::new(ClientConfig { confirmation_timeout: Duration::from_secs(5), ..ClientConfig::default() });
+        let id = r.master.select_and_execute(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+        r.pump();
+        r.now += Duration::from_secs(late);
+        r.mirror(Cause::ACTIVATION_CON, false);
+        assert_eq!(r.received.len(), 1, "no execute was sent");
+        assert_eq!(r.progress(id), ["Failed(timed out awaiting the activation confirmation)"]);
+        assert_eq!(unmatched(&r), 1, "the late confirmation is passed on");
+    }
+    // One tick earlier it still counts.
+    let mut r = MasterRig::new(ClientConfig { confirmation_timeout: Duration::from_secs(5), ..ClientConfig::default() });
+    r.master.select_and_execute(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    r.now += Duration::from_millis(4999);
+    r.mirror(Cause::ACTIVATION_CON, false);
+    assert_eq!(r.received.len(), 2);
+}
+
+#[test]
+fn a_cancelled_request_says_whether_it_had_left() {
+    let mut r = rig();
+    let sent = r.master.command(CA, Ioa(1), Command::single(true), r.now).unwrap();
+    r.pump();
+    assert!(r.master.cancel(sent, r.now));
+    assert!(!r.master.cancel(sent, r.now), "only once");
+    assert_eq!(r.progress(sent), Vec::<String>::new(), "reported by the next poll");
+    r.pump();
+    assert_eq!(r.progress(sent), ["Failed(cancelled awaiting the activation confirmation)"]);
+    assert_eq!(r.received.len(), 1, "an execute that has left is not recalled");
+    assert!(matches!(r.master.command(CA, Ioa(1), Command::single(true), r.now), Err(Error::Busy)), "its answer may still come");
+
+    // Fill the window: the next command waits, and cancelled it never leaves.
+    let mut r = rig();
+    for ioa in 0..12 {
+        r.master.read(CA, Ioa(ioa), r.now).unwrap();
+    }
+    let waiting = r.master.select_and_execute(CA, Ioa(1), Command::single(true), r.now).unwrap();
+    assert!(r.master.cancel(waiting, r.now));
+    r.advance(Duration::from_secs(11));
+    assert_eq!(r.progress(waiting), ["Failed(cancelled awaiting transmission; it was not sent)"]);
+    assert!(r.received.iter().all(|a| a.type_id() == TypeId::C_RD_NA_1));
+    r.master.command(CA, Ioa(1), Command::single(true), r.now).unwrap();
+}
+
+#[test]
+fn cancelling_a_select_deactivates_it_and_nothing_executes() {
+    let mut r = rig();
+    let id = r.master.select_and_execute(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    let select = r.received[0].clone();
+    assert!(r.master.cancel(id, r.now));
+    r.pump();
+    assert_eq!(r.received.len(), 2);
+    assert_eq!((r.received[1].cot.cause, &r.received[1].objects), (Cause::DEACTIVATION, &select.objects));
+    r.reply(&Asdu { cot: Cot::ACTIVATION_CON, ..select.clone() });
+    assert_eq!(r.received.len(), 2, "the late confirmation sends no execute");
+    assert!(matches!(r.master.command(CA, Ioa(5000), Command::single(true), r.now), Err(Error::Busy)));
+    r.reply(&Asdu { cot: Cot::new(Cause::DEACTIVATION_CON), ..select });
+    r.master.command(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+}
+
+#[test]
+fn select_execute_and_cancel_are_requests_of_their_own() {
+    let mut r = rig();
+    let close = Command::single(true);
+    let select = r.master.select(CA, Ioa(5000), close, r.now).unwrap();
+    r.pump();
+    r.mirror(Cause::ACTIVATION_CON, false);
+    assert_eq!(r.progress(select), ["Completed"]);
+    assert_eq!(r.received.len(), 1, "a select alone executes nothing");
+    let execute = r.master.command(CA, Ioa(5000), close, r.now).unwrap();
+    r.pump();
+    assert!(matches!(&r.received[1].objects, Objects::SingleCommand(o) if !o[0].element.is_select()));
+    r.mirror(Cause::ACTIVATION_CON, false);
+    r.mirror(Cause::ACTIVATION_TERMINATION, false);
+    assert_eq!(r.progress(execute), ["Confirmed", "Completed"]);
+
+    for (negative, end) in [(false, "Completed"), (true, "Failed(negative confirmation: deactivation confirmation (9), negative)")] {
+        let cancel = r.master.cancel_select(CA, Ioa(5000), close, r.now).unwrap();
+        r.pump();
+        assert_eq!(r.received.last().unwrap().cot.cause, Cause::DEACTIVATION);
+        r.mirror(Cause::ACTIVATION_CON, false);
+        assert!(r.progress(cancel).is_empty(), "the late confirmation of a select is not its answer");
+        r.mirror(Cause::DEACTIVATION_CON, negative);
+        assert_eq!(r.progress(cancel), [end]);
+    }
+    for r in [r.master.select(CA, Ioa(1), Command::bitstring(1), r.now), r.master.cancel_select(CA, Ioa(1), Command::bitstring(1), r.now)] {
+        assert!(matches!(r, Err(Error::InvalidArgument(_))));
+    }
+}
+
+#[test]
+fn a_select_that_timed_out_can_be_given_up() {
+    let mut r = rig();
+    r.master.select(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    r.advance(Duration::from_secs(16));
+    assert!(matches!(r.master.select(CA, Ioa(5000), Command::single(true), r.now), Err(Error::Busy)));
+    let cancel = r.master.cancel_select(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    r.mirror(Cause::DEACTIVATION_CON, false);
+    assert_eq!(r.progress(cancel), ["Completed"]);
+    r.master.select(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+}
+
+#[test]
+fn an_execute_carries_the_time_it_is_sent() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let millis = Arc::new(AtomicU64::new(station_support::BASE_MS));
+    let clock = Arc::clone(&millis);
+    let config = ClientConfig { time_tagged_commands: true, ..ClientConfig::default() };
+    let mut r = MasterRig::with_clock(config, move || Cp56Time2a::from_unix_millis(clock.load(Ordering::Relaxed)).unwrap());
+    r.master.select_and_execute(CA, Ioa(5000), Command::single(true), r.now).unwrap();
+    r.pump();
+    millis.fetch_add(4000, Ordering::Relaxed);
+    r.mirror(Cause::ACTIVATION_CON, false);
+    let times: Vec<_> =
+        r.received.iter().map(|a| if let Objects::SingleCommandCp56(o) = &a.objects { o[0].time.to_unix_millis().unwrap() } else { 0 }).collect();
+    assert_eq!(times, [station_support::BASE_MS, station_support::BASE_MS + 4000]);
+}
+
+#[test]
 fn a_timed_out_command_blocks_its_address_until_the_late_answer() {
     let mut r = rig();
     let command = |r: &mut MasterRig| r.master.command(CA, Ioa(5000), Command::single(true), r.now);

@@ -216,8 +216,8 @@ fn shutdown_reports_what_it_ends() {
         |_| Decision::Pending,
         |station| {
             let mut client = master(station.addr());
-            let confirmed = client.command(CA, Ioa(5000), Command::single(true)).unwrap().next().unwrap().unwrap();
-            assert!(matches!(confirmed, Progress::Confirmed));
+            client.with_station(|s, now| s.command(CA, Ioa(5000), Command::single(true), now)).unwrap();
+            while !matches!(client.next_event().unwrap().unwrap(), Event::Request { progress: Progress::Confirmed, .. }) {}
             station.shutdown();
             let (mut abandoned, mut disconnected) = (0, 0);
             while let Some(event) = station.next_event(Duration::from_millis(300)) {
@@ -256,9 +256,9 @@ fn a_panicking_handler_costs_its_connection_only() {
     let handler = |r: &CommandRequest| if r.command == Command::single(true) { panic!("handler bug") } else { Decision::Accept };
     Station::each(Server::builder, handler, |station| {
         let mut client = master(station.addr());
-        assert!(client.command(CA, Ioa(5000), Command::single(true)).unwrap().wait().is_err());
+        assert!(client.command(CA, Ioa(5000), Command::single(true)).is_err());
         station.wait_for_connections(0, Duration::from_secs(3));
-        master(station.addr()).command(CA, Ioa(5000), Command::single(false)).unwrap().wait().unwrap();
+        master(station.addr()).command(CA, Ioa(5000), Command::single(false)).unwrap();
         station.shutdown();
     });
 }
@@ -280,9 +280,8 @@ fn a_handler_may_call_every_method_of_the_handle() {
         })
         .unwrap();
     let mut client = master(handle.local_addr());
-    let steps: Vec<_> = client.command(CA, Ioa(5000), Command::single(true)).unwrap().map_while(Result::ok).collect();
+    client.command(CA, Ioa(5000), Command::single(true)).unwrap(); // answered before the shutdown took effect
     assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (None, None, 1, true)));
-    assert!(matches!(steps[..], [Progress::Confirmed, Progress::Completed]), "answered before the shutdown took effect");
     assert_eq!(handle.value(CA, Ioa(100)), Some(Value::from(true)), "the update was applied");
     assert_eq!(handle.connections(), 0);
 }
@@ -299,7 +298,7 @@ fn one_server_may_be_updated_from_the_handler_of_another() {
             Decision::Accept
         })
         .unwrap();
-    master(front.local_addr()).command(CA, Ioa(5000), Command::single(true)).unwrap().wait().unwrap();
+    master(front.local_addr()).command(CA, Ioa(5000), Command::single(true)).unwrap();
     front.shutdown();
     backend.shutdown();
 }

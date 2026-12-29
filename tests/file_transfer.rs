@@ -151,18 +151,17 @@ fn file_ready_rejects_oversize_and_completion_reports_the_file_identity() {
 }
 
 #[test]
-fn cancel_download_targets_one_request_and_uses_resolved_name() {
+fn cancel_targets_one_request_and_uses_the_resolved_name() {
     let mut r = MasterRig::new(ClientConfig::default());
     let point = r.master.read(CA, Ioa(8), r.now).unwrap();
     let id = r.master.download(CA, Ioa(7), FileName(0), r.now).unwrap();
     r.reply(&response(InformationObject::new(Ioa(7), FileReady { name: 2, length: 8, qualifier: 0 })));
-    assert!(!r.master.cancel_download(point, r.now));
-    assert!(r.master.cancel_download(id, r.now));
-    assert!(!r.master.cancel_download(id, r.now));
+    assert!(r.master.cancel(id, r.now));
+    assert!(!r.master.cancel(id, r.now));
     r.pump();
     assert!(r.master.is_pending(point));
     assert!(matches!(&r.received.last().unwrap().objects,Objects::CallSelect(o) if o[0].element==CallSelect{name:2,section:0,qualifier:3}));
-    assert!(r.events.iter().any(|e| matches!(e, Event::Request{id:r,progress:Progress::Failed(Error::File(FileError::Cancelled))} if *r==id)));
+    assert!(r.events.iter().any(|e| matches!(e, Event::Request{id:r,progress:Progress::Failed(Error::Cancelled(_))} if *r==id)));
 }
 
 #[cfg(feature = "tokio")]
@@ -189,7 +188,7 @@ async fn dropping_download_future_deactivates_selected_file() {
     }
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            if matches!(client.next_event().await.unwrap(), Some(Event::Request { progress: Progress::Failed(Error::File(FileError::Cancelled)), .. })) {
+            if matches!(client.next_event().await.unwrap(), Some(Event::Request { progress: Progress::Failed(Error::Cancelled(_)), .. })) {
                 break;
             }
         }
@@ -223,7 +222,7 @@ fn timeout_deactivates_and_retry_waits_for_ordered_confirmation() {
     let mut stale_confirmation = r.received.last().unwrap().clone();
     stale_confirmation.cot = Cot::ACTIVATION_CON;
     let sent = r.received.len();
-    assert!(r.master.cancel_download(abandoned_retry, r.now));
+    assert!(r.master.cancel(abandoned_retry, r.now));
     r.pump();
     assert_eq!(r.received.len(), sent, "the retry never sent a select to deactivate");
     let retry = r.master.download(CA, ioa, 2, r.now).unwrap();
@@ -246,7 +245,7 @@ fn cancelled_downloads_late_reply_cannot_supply_successor_contents() {
     let ioa = Ioa(7);
     let first = r.master.download(CA, ioa, 2, r.now).unwrap();
     r.pump();
-    assert!(r.master.cancel_download(first, r.now));
+    assert!(r.master.cancel(first, r.now));
     let retry = r.master.download(CA, ioa, 2, r.now).unwrap();
     r.pump();
     let mut fence = r.received.last().unwrap().clone();
@@ -276,7 +275,7 @@ fn failed_retry_confirmation_never_selects_a_file() {
     for rejected in [true, false] {
         let mut r = MasterRig::new(ClientConfig { confirmation_timeout: std::time::Duration::from_secs(1), ..ClientConfig::default() });
         let first = r.master.download(CA, Ioa(7), 2, r.now).unwrap();
-        assert!(r.master.cancel_download(first, r.now));
+        assert!(r.master.cancel(first, r.now));
         let retry = r.master.download(CA, Ioa(7), 2, r.now).unwrap();
         r.pump();
         let count = r.received.len();

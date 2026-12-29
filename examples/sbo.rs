@@ -20,12 +20,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     client.start()?;
 
     println!("select, then execute:");
-    for step in client.select_and_execute(ca, Ioa(5000), Command::double(DoublePointValue::On))? {
-        println!("  {:?}", step?);
-    }
+    client.select(ca, Ioa(5000), Command::double(DoublePointValue::On))?;
+    client.command(ca, Ioa(5000), Command::double(DoublePointValue::On))?;
+
+    println!("select, then think again:");
+    client.select(ca, Ioa(5000), Command::double(DoublePointValue::Off))?;
+    client.cancel_select(ca, Ioa(5000), Command::double(DoublePointValue::Off))?;
+
+    println!("both in one call:");
+    client.select_and_execute(ca, Ioa(5000), Command::double(DoublePointValue::On))?;
 
     println!("execute without a select:");
-    match client.command(ca, Ioa(5000), Command::double(DoublePointValue::Off))?.wait() {
+    match client.command(ca, Ioa(5000), Command::double(DoublePointValue::Off)) {
         Err(Error::Negative { cot }) => println!("  refused by the outstation: {cot}"),
         other => println!("  unexpected: {other:?}"),
     }

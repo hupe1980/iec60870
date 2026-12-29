@@ -237,17 +237,18 @@ impl TlsStream {
 
 impl Read for TlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut raw = [0u8; 4096];
-        loop {
-            while self.conn.wants_write() {
-                self.conn.write_tls(&mut self.sock)?;
-            }
-            if let Some(result) = read_plain(&mut self.conn, buf) {
-                return result;
-            }
-            let n = self.sock.read(&mut raw)?;
-            absorb(&mut self.conn, raw.get(..n).unwrap_or_default(), &mut self.sock)?;
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut self.sock)?;
         }
+        if let Some(result) = read_plain(&mut self.conn, buf) {
+            return result;
+        }
+        let mut raw = [0u8; 4096];
+        let n = self.sock.read(&mut raw)?;
+        absorb(&mut self.conn, raw.get(..n).unwrap_or_default(), &mut self.sock)?;
+        // Without a whole record yet the caller gets its turn: a peer that trickles octets must
+        // not hold it past its timers. `read_exact` and the like simply read on.
+        read_plain(&mut self.conn, buf).unwrap_or_else(|| Err(ErrorKind::Interrupted.into()))
     }
 }
 

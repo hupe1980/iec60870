@@ -257,9 +257,24 @@ enum Kind {
     },
     Command {
         command: Command,
-        selecting: bool,
+        step: Step,
     },
     Other,
+}
+
+/// What of a command procedure is under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// An execute on its own.
+    Execute,
+    /// A select on its own.
+    Select,
+    /// A select whose confirmation sends the execute.
+    SelectFirst,
+    /// The execute after its select.
+    Selected,
+    /// The deactivation of a select.
+    CancelSelect,
 }
 
 #[derive(Clone, Debug)]
@@ -275,7 +290,6 @@ struct Pending {
     kind: Kind,
     awaiting: Awaiting,
     deadline: Instant,
-    time: Option<Cp56Time2a>,
     /// The ASDU last sent for it: its answers mirror the object.
     sent: Vec<u8>,
 }
@@ -412,13 +426,13 @@ impl<L: StationLink> ControllingStation<L> {
     /// To the broadcast address, it completes with the first station's termination.
     pub fn interrogate(&mut self, ca: CommonAddress, qoi: Interrogation, now: Instant) -> Result<RequestId, Error> {
         let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), InformationObject::new(Ioa(0), qoi));
-        self.request(&asdu, Kind::Interrogation(qoi), None, now)
+        self.request(&asdu, Kind::Interrogation(qoi), now)
     }
 
     /// Counter interrogation with its freeze/reset qualifier → [`Event::CounterInterrogationComplete`].
     pub fn counter_interrogate(&mut self, ca: CommonAddress, qcc: CounterInterrogation, now: Instant) -> Result<RequestId, Error> {
         let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), InformationObject::new(Ioa(0), qcc));
-        self.request(&asdu, Kind::Counter(qcc), None, now)
+        self.request(&asdu, Kind::Counter(qcc), now)
     }
 
     /// Download one record. A completed transfer emits an [`Event::File`].
@@ -427,6 +441,7 @@ impl<L: StationLink> ControllingStation<L> {
         if ca.0 == self.config.profile.ca.max() || !(120..=125).all(|n| self.config.profile.permits(TypeId(n))) {
             return Err(Error::InvalidArgument("download requires unicast and the file transfer types"));
         }
+        self.touch(now);
         if self.pending.iter().any(|p| p.download.is_some() || (p.kind == Kind::Directory && p.ca == ca && ioa == Ioa(0))) {
             return Err(Error::Busy);
         }
@@ -443,7 +458,7 @@ impl<L: StationLink> ControllingStation<L> {
             }
             id
         } else {
-            self.request(&asdu, Kind::Other, None, now)?
+            self.request(&asdu, Kind::Other, now)?
         };
         if let Some(p) = self.pending.iter_mut().find(|p| p.id == id) {
             p.download = Some(super::download::Download::new(name));
@@ -451,32 +466,25 @@ impl<L: StationLink> ControllingStation<L> {
         Ok(id)
     }
 
-    /// Cancel a pending download and queue a file deactivation for its peer.
-    /// Returns false for completed requests and requests of other kinds. Before its next
-    /// download the station synchronizes with the peer using a test command.
-    #[cfg(feature = "file-transfer")]
-    pub fn cancel_download(&mut self, id: RequestId, now: Instant) -> bool {
-        let Some(i) = self.pending.iter().position(|p| p.id == id && p.download.is_some()) else { return false };
-        self.touch(now);
-        self.deactivate_download(i);
-        self.finish(i, Progress::Failed(super::FileError::Cancelled.into()));
-        self.pump();
-        true
-    }
-
     #[cfg(feature = "file-transfer")]
     fn deactivate_download(&mut self, i: usize) {
-        let Some(p) = self.pending.get(i) else { return };
-        let Some(d) = &p.download else { return };
+        if let Some(bytes) = self.file_deactivation(i) {
+            self.submit(None, bytes);
+        }
+    }
+
+    /// The deactivation of download `i`, if the outstation may have it selected.
+    #[cfg(feature = "file-transfer")]
+    fn file_deactivation(&mut self, i: usize) -> Option<Vec<u8>> {
+        let p = self.pending.get(i)?;
+        let d = p.download.as_ref()?;
         if matches!(p.kind, Kind::DownloadSync { .. }) {
-            return;
+            return None;
         }
         self.download_needs_sync = true;
         let call = crate::types::CallSelect { name: d.name.0, section: 0, qualifier: 3 };
         let message = Asdu::new(p.ca, self.cot(Cause::FILE_TRANSFER), InformationObject::new(p.ioa, call));
-        if let Ok(bytes) = message.to_vec(&self.config.profile) {
-            self.submit(None, bytes);
-        }
+        message.to_vec(&self.config.profile).ok()
     }
 
     /// Request the directory of one station. The result is an [`Event::Directory`].
@@ -485,18 +493,19 @@ impl<L: StationLink> ControllingStation<L> {
         if ca.0 == self.config.profile.ca.max() || !self.config.profile.permits(TypeId::F_DR_TA_1) {
             return Err(Error::InvalidArgument("directory requires a unicast address and a profile permitting directory entries"));
         }
+        self.touch(now);
         if self.pending.iter().any(|p| p.ca == ca && matches!(p.kind, Kind::DownloadSync { target: Ioa(0), .. })) {
             return Err(Error::Busy);
         }
         let call = super::file_store::DIRECTORY_CALL;
         let asdu = Asdu::new(ca, self.cot(Cause::REQUEST), InformationObject::new(Ioa(0), call));
-        self.request(&asdu, Kind::Directory, None, now)
+        self.request(&asdu, Kind::Directory, now)
     }
 
     /// Reads one point (COT 5); the reply is an [`Event::Point`], then `Completed`.
     pub fn read(&mut self, ca: CommonAddress, ioa: Ioa, now: Instant) -> Result<RequestId, Error> {
         let asdu = Asdu::new(ca, self.cot(Cause::REQUEST), InformationObject::new(ioa, Read));
-        self.request(&asdu, Kind::Read, None, now)
+        self.request(&asdu, Kind::Read, now)
     }
 
     /// Clock synchronisation with the time of the clock.
@@ -506,28 +515,89 @@ impl<L: StationLink> ControllingStation<L> {
             return Err(Error::InvalidArgument("local clock is invalid or outside the CP56Time2a calendar"));
         }
         let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), InformationObject::new(Ioa(0), ClockSync).at(time));
-        self.request(&asdu, Kind::Other, None, now)
+        self.request(&asdu, Kind::Other, now)
     }
 
-    /// A direct command (execute): ACTCON, then ACTTERM (unless `command_termination` is off).
+    /// A command (execute), direct or after its [`select`](Self::select): ACTCON
+    /// ([`Progress::Confirmed`]), then ACTTERM ([`Progress::Completed`]; the ACTCON completes it
+    /// with `command_termination` off).
     pub fn command(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>, now: Instant) -> Result<RequestId, Error> {
-        let command = command.into().execute();
-        let time = self.config.time_tagged_commands.then(|| self.clock.now());
-        let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), command_objects(ioa, command, time));
-        self.request(&asdu, Kind::Command { command, selecting: false }, time, now)
+        self.issue(ca, ioa, command.into().execute(), Step::Execute, now)
+    }
+
+    /// Selects a command point without executing it: [`Progress::Completed`] on the ACTCON.
+    /// [`command`](Self::command) with the same value executes it,
+    /// [`cancel_select`](Self::cancel_select) gives it up; the outstation ends the selection by
+    /// itself after its select timeout.
+    pub fn select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>, now: Instant) -> Result<RequestId, Error> {
+        self.issue(ca, ioa, command.into(), Step::Select, now)
+    }
+
+    /// Gives up a [`select`](Self::select) of the same value: a deactivation,
+    /// [`Progress::Completed`] on its DEACTCON.
+    pub fn cancel_select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>, now: Instant) -> Result<RequestId, Error> {
+        self.issue(ca, ioa, command.into(), Step::CancelSelect, now)
     }
 
     /// Select-before-operate: the select, on its positive ACTCON ([`Progress::Selected`]) the
-    /// execute with the same value, its ACTCON ([`Progress::Confirmed`]) and ACTTERM
-    /// ([`Progress::Completed`]).
+    /// execute with the same value and the time of that moment, its ACTCON
+    /// ([`Progress::Confirmed`]) and ACTTERM ([`Progress::Completed`]).
     pub fn select_and_execute(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>, now: Instant) -> Result<RequestId, Error> {
-        let command = command.into().execute();
-        if matches!(command, Command::Bitstring(_)) {
+        self.issue(ca, ioa, command.into(), Step::SelectFirst, now)
+    }
+
+    fn issue(&mut self, ca: CommonAddress, ioa: Ioa, command: Command, step: Step, now: Instant) -> Result<RequestId, Error> {
+        if step != Step::Execute && matches!(command, Command::Bitstring(_)) {
             return Err(Error::InvalidArgument("a bitstring command has no select"));
         }
+        let asdu = self.command_asdu(ca, ioa, command, step);
+        self.request(&asdu, Kind::Command { command, step }, now)
+    }
+
+    fn command_asdu(&self, ca: CommonAddress, ioa: Ioa, command: Command, step: Step) -> Asdu {
+        let (cause, command) = match step {
+            Step::Execute | Step::Selected => (Cause::ACTIVATION, command.execute()),
+            Step::Select | Step::SelectFirst => (Cause::ACTIVATION, command.select()),
+            Step::CancelSelect => (Cause::DEACTIVATION, command.select()),
+        };
         let time = self.config.time_tagged_commands.then(|| self.clock.now());
-        let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), command_objects(ioa, command.select(), time));
-        self.request(&asdu, Kind::Command { command, selecting: true }, time, now)
+        Asdu::new(ca, self.cot(cause), command_objects(ioa, command, time))
+    }
+
+    /// Gives up request `id`: it fails with [`Error::Cancelled`], which says whether it had
+    /// left the station. What has not left never will. A select the outstation may hold is
+    /// deactivated, and so is a file transfer; an execute that has left cannot be recalled, so
+    /// its outcome stays unknown. False if `id` is not outstanding.
+    pub fn cancel(&mut self, id: RequestId, now: Instant) -> bool {
+        self.touch(now);
+        let Some(i) = self.pending.iter().position(|p| p.id == id) else { return false };
+        let unsent = self.withdraw(i);
+        let follow_up = self.deactivation(i, unsent);
+        let awaiting = self.give_up(i, unsent);
+        self.finish(i, Progress::Failed(Error::Cancelled(awaiting)));
+        if let Some(bytes) = follow_up {
+            self.submit(None, bytes);
+        }
+        self.pump();
+        true
+    }
+
+    /// The deactivation of what request `i` started, if the outstation may hold it.
+    fn deactivation(&mut self, i: usize, unsent: bool) -> Option<Vec<u8>> {
+        let p = self.pending.get(i)?;
+        #[cfg(feature = "file-transfer")]
+        if p.download.is_some() {
+            return if unsent { None } else { self.file_deactivation(i) };
+        }
+        let Kind::Command { command, step } = p.kind else { return None };
+        // An execute that has left ends the selection by itself.
+        let selected = match step {
+            Step::Select | Step::SelectFirst => !unsent,
+            Step::Selected => unsent,
+            Step::Execute | Step::CancelSelect => false,
+        };
+        let asdu = selected.then(|| self.command_asdu(p.ca, p.ioa, command, Step::CancelSelect))?;
+        asdu.to_vec(&self.config.profile).ok()
     }
 
     /// The test command: `C_TS_TA_1` with a counter and the clock's time where the profile
@@ -540,13 +610,13 @@ impl<L: StationLink> ControllingStation<L> {
         } else {
             Asdu::new(ca, cot, InformationObject::new(Ioa(0), TestCommand::PATTERN))
         };
-        self.request(&asdu, Kind::Other, None, now)
+        self.request(&asdu, Kind::Other, now)
     }
 
     /// Reset process.
     pub fn reset_process(&mut self, ca: CommonAddress, qrp: ResetProcess, now: Instant) -> Result<RequestId, Error> {
         let asdu = Asdu::new(ca, self.cot(Cause::ACTIVATION), InformationObject::new(Ioa(0), qrp));
-        self.request(&asdu, Kind::Other, None, now)
+        self.request(&asdu, Kind::Other, now)
     }
 
     /// Parameter loading (110–112) or activation (113).
@@ -558,7 +628,7 @@ impl<L: StationLink> ControllingStation<L> {
             Parameter::Float(p) => Asdu::new(ca, cot, InformationObject::new(ioa, p)),
             Parameter::Activation(p) => Asdu::new(ca, cot, InformationObject::new(ioa, p)),
         };
-        self.request(&asdu, Kind::Other, None, now)
+        self.request(&asdu, Kind::Other, now)
     }
 
     /// Sends any ASDU without tracking it (the escape hatch for what has no method).
@@ -577,12 +647,33 @@ impl<L: StationLink> ControllingStation<L> {
         Cot::new(cause).with_originator(self.config.originator)
     }
 
+    /// Time reaches `now`. What is due fails first, so nothing that follows can send it or
+    /// take a late answer for its own.
     fn touch(&mut self, now: Instant) {
         self.now = now;
         self.deadline_dirty = true;
+        // Everything due is withdrawn before anything is submitted: a submission makes the
+        // link send what it has queued.
+        #[cfg(feature = "file-transfer")]
+        let mut deactivations = Vec::new();
+        while let Some(i) = self.pending.iter().position(|p| p.deadline <= now) {
+            let unsent = self.withdraw(i);
+            #[cfg(feature = "file-transfer")]
+            if !unsent {
+                deactivations.extend(self.file_deactivation(i));
+            }
+            self.time_out(i, unsent);
+        }
+        #[cfg(feature = "file-transfer")]
+        if !deactivations.is_empty() {
+            for bytes in deactivations {
+                self.submit(None, bytes);
+            }
+            self.pump();
+        }
     }
 
-    fn request(&mut self, asdu: &Asdu, kind: Kind, time: Option<Cp56Time2a>, now: Instant) -> Result<RequestId, Error> {
+    fn request(&mut self, asdu: &Asdu, kind: Kind, now: Instant) -> Result<RequestId, Error> {
         self.touch(now);
         if !self.link.is_started() {
             return Err(Error::NotStarted);
@@ -591,8 +682,10 @@ impl<L: StationLink> ControllingStation<L> {
         let ca = asdu.common_address;
         let ioa = asdu.objects.ioa(0).unwrap_or_default();
         self.late.retain(|l| l.until > now);
+        // The confirmation of a deactivation passes for no other answer.
+        let cancels = matches!(kind, Kind::Command { step: Step::CancelSelect, .. });
         if self.pending.iter().any(|p| p.type_id == type_id && p.ca == ca && p.ioa == ioa)
-            || self.late.iter().any(|l| l.type_id == type_id && l.ca == ca && l.ioa == ioa)
+            || !cancels && self.late.iter().any(|l| l.type_id == type_id && l.ca == ca && l.ioa == ioa)
         {
             return Err(Error::Busy);
         }
@@ -617,7 +710,6 @@ impl<L: StationLink> ControllingStation<L> {
             kind,
             awaiting,
             deadline: now + self.config.confirmation_timeout,
-            time,
             sent: bytes.clone(),
         });
         self.submit(Some(id), bytes);
@@ -648,15 +740,19 @@ impl<L: StationLink> ControllingStation<L> {
         self.outgoing.len() < waiting || self.link.withdraw(&p.sent)
     }
 
-    /// Fails request `index`, whose time is up.
-    fn time_out(&mut self, index: usize) {
-        let unsent = self.withdraw(index);
-        let Some(p) = self.pending.get(index) else { return };
-        let awaiting = if unsent { Awaiting::Transmission } else { p.awaiting };
-        if !unsent && matches!(p.kind, Kind::Command { .. }) {
+    /// Fails request `index`, whose time is up; `unsent` if its last ASDU never left.
+    fn time_out(&mut self, index: usize, unsent: bool) {
+        let awaiting = self.give_up(index, unsent);
+        self.finish(index, Progress::Failed(Error::Timeout(awaiting)));
+    }
+
+    /// What request `index` still waits for. The answer to a command that has left may yet come.
+    fn give_up(&mut self, index: usize, unsent: bool) -> Awaiting {
+        let Some(p) = self.pending.get(index).filter(|_| !unsent) else { return Awaiting::Transmission };
+        if matches!(p.kind, Kind::Command { step, .. } if step != Step::CancelSelect) {
             self.late.push(Late { type_id: p.type_id, ca: p.ca, ioa: p.ioa, until: self.now + self.config.confirmation_timeout });
         }
-        self.finish(index, Progress::Failed(Error::Timeout(awaiting)));
+        p.awaiting
     }
 
     fn pump(&mut self) {
@@ -811,7 +907,7 @@ impl<L: StationLink> ControllingStation<L> {
         if !matches_test || cot.test || (self.config.profile.cot.octets() == 2 && cot.originator != self.config.originator) {
             return self.emit(Event::Asdu(asdu));
         }
-        if cot.negative || matches!(cot.cause.value(), 44..=47) {
+        if cot.negative || cot.cause.is_unknown() {
             return self.finish(i, Progress::Failed(Error::Negative { cot }));
         }
         if cot.cause != Cause::ACTIVATION_CON {
@@ -890,32 +986,37 @@ impl<L: StationLink> ControllingStation<L> {
         let type_id = asdu.type_id();
         let ioa = asdu.objects.ioa(0).unwrap_or_default();
         let cot = asdu.cot;
-        let refused = cot.negative || matches!(cot.cause.value(), 44..=47);
+        // A refused deactivation leaves the request running.
+        let refused = cot.negative && cot.cause != Cause::DEACTIVATION_CON || cot.cause.is_unknown();
         let ours = !cot.test && (self.config.profile.cot.octets() == 1 || cot.originator == self.config.originator);
         let object = mirrored(bytes, type_id, &self.config.profile);
         let answered = |p: &Pending| p.type_id == type_id && matches_ca(p) && p.ioa == ioa && mirrored(&p.sent, type_id, &self.config.profile) == object;
         let Some(i) = self.pending.iter().position(answered).filter(|_| ours) else {
-            let last = refused || cot.cause == Cause::ACTIVATION_TERMINATION || !self.config.command_termination;
+            let last = refused || matches!(cot.cause, Cause::ACTIVATION_TERMINATION | Cause::DEACTIVATION_CON) || !self.config.command_termination;
             self.late.retain(|l| !(last && l.type_id == type_id && l.ca == ca && l.ioa == ioa));
             return self.emit(Event::Asdu(asdu));
         };
-        let Some(&Pending { id, ca, ioa, kind, time, awaiting, .. }) = self.pending.get(i) else { return };
+        let Some(&Pending { id, ca, ioa, kind, awaiting, .. }) = self.pending.get(i) else { return };
         #[cfg(feature = "file-transfer")]
         if let Kind::DownloadSync { target, counter } = kind {
             return self.on_download_sync(i, asdu, target, counter);
+        }
+        if let Kind::Command { step: Step::CancelSelect, .. } = kind {
+            return self.on_select_cancelled(i, asdu);
         }
         if refused {
             return self.finish(i, Progress::Failed(Error::Negative { cot }));
         }
         match (cot.cause, kind) {
-            (Cause::ACTIVATION_CON, Kind::Command { command, selecting: true }) => {
-                let execute = Asdu::new(ca, self.cot(Cause::ACTIVATION), command_objects(ioa, command, time));
+            (Cause::ACTIVATION_CON, Kind::Command { step: Step::Select, .. }) => self.finish(i, Progress::Completed),
+            (Cause::ACTIVATION_CON, Kind::Command { command, step: Step::SelectFirst }) => {
+                let execute = self.command_asdu(ca, ioa, command, Step::Selected);
                 let bytes = match execute.to_vec(&self.config.profile) {
                     Ok(bytes) => bytes,
                     Err(e) => return self.finish(i, Progress::Failed(e.into())),
                 };
                 if let Some(q) = self.pending.get_mut(i) {
-                    q.kind = Kind::Command { command, selecting: false };
+                    q.kind = Kind::Command { command, step: Step::Selected };
                     q.deadline = self.now + self.config.confirmation_timeout;
                     q.sent.clone_from(&bytes);
                 }
@@ -948,6 +1049,18 @@ impl<L: StationLink> ControllingStation<L> {
             }
             _ => self.emit(Event::Asdu(asdu)),
         }
+    }
+
+    fn on_select_cancelled(&mut self, i: usize, asdu: Asdu) {
+        let cot = asdu.cot;
+        if cot.cause != Cause::DEACTIVATION_CON && !cot.cause.is_unknown() {
+            return self.emit(Event::Asdu(asdu)); // the late answer to the select
+        }
+        if let Some(&Pending { type_id, ca, ioa, .. }) = self.pending.get(i) {
+            self.late.retain(|l| !(l.type_id == type_id && l.ca == ca && l.ioa == ioa));
+        }
+        let refused = cot.negative || cot.cause.is_unknown();
+        self.finish(i, if refused { Progress::Failed(Error::Negative { cot }) } else { Progress::Completed });
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -1016,13 +1129,6 @@ impl<L: StationLink> Protocol for ControllingStation<L> {
     fn handle_timeout(&mut self, now: Instant) {
         self.touch(now);
         self.link.handle_timeout(now);
-        self.pump();
-        while let Some(i) = self.pending.iter().position(|p| p.deadline <= now) {
-            #[cfg(feature = "file-transfer")]
-            self.deactivate_download(i);
-            self.time_out(i);
-        }
-        #[cfg(feature = "file-transfer")]
         self.pump();
     }
 

@@ -105,7 +105,7 @@ fn rust_client(image: &str, pki: &Pki, version: &str, protocol: &str) {
     let replies: Vec<_> = client.interrogate(CA).unwrap().collect::<Result<_, _>>().unwrap();
     assert!(matches!(replies.last(), Some(Event::InterrogationComplete { .. })));
     assert!(replies.iter().any(|e| matches!(e, Event::Point(p) if p.ioa == Ioa(200))));
-    client.command(CA, Ioa(5000), Command::single(true)).unwrap().wait().unwrap();
+    client.command(CA, Ioa(5000), Command::single(true)).unwrap();
     client.stop().unwrap();
     drop(client);
     verified(&events.lock().unwrap(), protocol);

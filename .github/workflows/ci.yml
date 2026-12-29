@@ -1,5 +1,7 @@
 name: CI
 on:
+  schedule:
+    - cron: '17 4 * * 1' # new advisories, and Wireshark and nightly as they move
   push:
     branches: ['**']
     tags-ignore: ['v*']
@@ -32,7 +34,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Check each feature in isolation, including documentation examples
         run: |
-          for feature in "" std cs104 cs101 serial tokio tls tls-aws-lc-rs tls-ring file-transfer file-store-fs cli; do
+          for feature in "" std cs104 cs101 serial tokio cs104,tokio tls tls-aws-lc-rs tls-ring file-transfer file-store-fs serde cli; do
             cargo check --locked --no-default-features --features "$feature" --all-targets
             RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features --features "$feature"
             cargo test --locked --no-default-features --features "$feature" --doc
@@ -68,7 +70,7 @@ jobs:
       - name: Simulate 10,000 seeds per scenario
         env:
           SIM_SEEDS: '10000'
-        run: cargo test --locked --release --all-features --test simulation --test cs101_simulation --test station_simulation
+        run: cargo test --locked --release --all-features --test simulation --test cs101_simulation --test station_simulation --test cs101_station_simulation
       - name: Run the local examples
         run: |
           for path in examples/*.rs; do
@@ -147,6 +149,7 @@ jobs:
           rustup toolchain install nightly --profile minimal
           cargo install --locked cargo-fuzz --version 0.13.2
           cargo fetch --locked --manifest-path fuzz/Cargo.toml
+          IEC60870_FUZZ_SEEDS="$PWD/fuzz/corpus" cargo test --locked --test attack_captures
           targets=$(cargo fuzz list)
           test -n "$targets"
           for name in $targets; do

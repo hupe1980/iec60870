@@ -1,6 +1,6 @@
 | Profile item | This crate | Instead |
 |---|---|---|
-| TLS 1.2 renegotiation for session-key refresh | not supported; a renegotiation request from the peer is refused with a `no_renegotiation` alert | a new connection, or a TLS 1.3 key update (`TlsStream::refresh_keys`) |
+| TLS 1.2 renegotiation for session-key refresh | not supported; a renegotiation request from the peer is refused with a `no_renegotiation` alert | a new connection; an application that drives the `TlsStream` itself can update TLS 1.3 keys (`TlsStream::refresh_keys`) |
 | `TLS_RSA_WITH_AES_128_CBC_SHA256` (RSA key transport, CBC) | not offered | the ECDHE suites |
 | `TLS_DHE_RSA_WITH_AES_128_GCM_SHA256` (finite-field DHE) | not offered | `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` |
 | TLS 1.3 `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256` | not offered | `TLS_AES_128_GCM_SHA256` |

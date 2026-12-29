@@ -140,11 +140,11 @@ fn simulated_station_serves_decisions_and_records_disconnected_peer() {
     client.start().unwrap();
     let points: Vec<_> = client.interrogate(ca).unwrap().map(Result::unwrap).filter_map(|e| if let Event::Point(p) = e { Some(p) } else { None }).collect();
     assert_eq!(points.len(), 14); // integrated totals use counter interrogation
-    assert!(client.select_and_execute(ca, Ioa(5003), Command::single(true)).unwrap().wait().is_err());
-    assert!(client.command(ca, Ioa(5000), Command::double(DoublePointValue::Off)).unwrap().wait().is_err());
-    client.select_and_execute(ca, Ioa(5000), Command::double(DoublePointValue::Off)).unwrap().wait().unwrap();
+    assert!(client.select_and_execute(ca, Ioa(5003), Command::single(true)).is_err());
+    assert!(client.command(ca, Ioa(5000), Command::double(DoublePointValue::Off)).is_err());
+    client.select_and_execute(ca, Ioa(5000), Command::double(DoublePointValue::Off)).unwrap();
     assert_eq!(client.read(ca, Ioa(100)).unwrap().value, Value::from(DoublePointValue::Off));
-    client.command(ca, Ioa(5002), Command::step(StepDirection::Higher)).unwrap().wait().unwrap();
+    client.command(ca, Ioa(5002), Command::step(StepDirection::Higher)).unwrap();
     assert_eq!(client.read(ca, Ioa(110)).unwrap().value, StepPosition::new(6).into());
     client.clock_sync(ca).unwrap();
     drop(client);

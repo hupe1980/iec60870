@@ -87,7 +87,8 @@ pub struct ServerConfig {
     /// The field widths and permitted types (default [`Profile::IEC104`]).
     pub profile: Profile,
     /// Events each redundancy group buffers, sent and unsent (default 1024). When full, the
-    /// oldest unsent event is dropped and [`ServerEvent::EventsLost`] reports it.
+    /// oldest unsent event is dropped (the new one, if all are transmitted and unacknowledged) and
+    /// [`ServerEvent::EventsLost`] reports it.
     pub event_capacity: usize,
     /// How long an accepted select waits for its execute (default 10 s).
     pub select_timeout: Duration,
@@ -95,9 +96,10 @@ pub struct ServerConfig {
     /// way (default `None`: not checked). A command outside it, or whose tag or station time is
     /// invalid, is discarded without an answer and reported as [`ServerEvent::StaleCommand`].
     pub max_command_age: Option<Duration>,
-    /// The period of cyclic transmission, COT 1 (default 60 s; only points marked cyclic).
+    /// The period of cyclic transmission, COT 1 (default 60 s; zero sends none; only points
+    /// marked cyclic).
     pub cyclic_period: Duration,
-    /// The period of the background scan, COT 2 (default off).
+    /// The period of the background scan, COT 2 (default off, as is zero).
     pub background_period: Option<Duration>,
     /// The end of initialisation sent per common address before anything else (default
     /// local power on; `None` sends none).
@@ -162,6 +164,15 @@ pub enum ServerEvent {
         /// The request, with its connection and operation.
         request: CommandRequest,
     },
+    /// The handler accepted an execute, but its [`feedback`](CommandHandler::feedback) named an
+    /// unknown point or a value of another kind: the command is confirmed and its termination is
+    /// negative.
+    FeedbackFailed {
+        /// The request.
+        request: CommandRequest,
+        /// Why the point was not updated.
+        error: UpdateError,
+    },
     /// A selected file transfer ended.
     #[cfg(feature = "file-transfer")]
     FileTransfer {
@@ -197,7 +208,8 @@ pub enum ServerEvent {
         /// The connection now started.
         to: ConnectionId,
     },
-    /// The event buffer of `group` overflowed and `count` events were dropped.
+    /// `count` events of `group` were dropped: its buffer overflowed, a master reset it
+    /// ([`ResetProcess::EVENT_BUFFER`]), or the link cannot carry them.
     EventsLost {
         /// The group.
         group: GroupId,
@@ -276,10 +288,28 @@ struct Group {
     started: Option<ConnectionId>,
 }
 
+/// An ASDU submitted to the link and not acknowledged, with what it takes to send it again.
 #[derive(Debug)]
-enum InFlight {
+struct InFlight {
+    class: Class,
+    bytes: Vec<u8>,
+    content: Content,
+}
+
+#[derive(Debug)]
+enum Content {
     Events(Vec<Buffered>),
-    Other,
+    Confirmation,
+    Reply { bulk: bool, terminates: Option<(TypeId, CommonAddress)> },
+    Scan(Scan),
+}
+
+/// The points of one cyclic or background ASDU.
+#[derive(Debug, Clone)]
+struct Scan {
+    cause: Cause,
+    ca: CommonAddress,
+    points: Vec<Ioa>,
 }
 
 #[derive(Debug)]
@@ -301,13 +331,39 @@ struct Connection<L> {
     id: ConnectionId,
     link: L,
     group: usize,
-    /// Confirmations and interrogation replies (class 1), before events.
+    /// Confirmations and terminations (class 1), before everything else: a command must not
+    /// wait for an interrogation or a file.
+    confirmations: VecDeque<Vec<u8>>,
+    /// Data asked for (class 1), before events: an event is newer than the data already read.
     replies: VecDeque<Reply>,
-    /// Cyclic and background data (class 2), after events.
-    cyclic: VecDeque<(Cause, Vec<u8>)>,
-    in_flight: VecDeque<(Class, InFlight)>,
+    /// Cyclic and background data (class 2), after events: the points of one ASDU each, read
+    /// when it is sent, so that no value goes out after a newer event.
+    cyclic: VecDeque<Scan>,
+    in_flight: VecDeque<InFlight>,
     deadline: Option<Instant>,
     closed: bool,
+}
+
+impl<L> Connection<L> {
+    /// The oldest submitted ASDU of `class`, or of any.
+    fn oldest(&self, class: Option<Class>) -> Option<usize> {
+        self.in_flight.iter().position(|e| class.is_none_or(|k| k == e.class))
+    }
+
+    /// Puts an ASDU's content back at the head of the queue it came from.
+    fn put_back(&mut self, group: &mut Group, entry: InFlight) {
+        match entry.content {
+            Content::Events(events) => {
+                group.in_flight = group.in_flight.saturating_sub(events.len());
+                for e in events.into_iter().rev() {
+                    group.pending.push_front(e);
+                }
+            }
+            Content::Confirmation => self.confirmations.push_front(entry.bytes),
+            Content::Reply { bulk, terminates } => self.replies.push_front(Reply { bytes: entry.bytes, bulk, terminates }),
+            Content::Scan(scan) => self.cyclic.push_front(scan),
+        }
+    }
 }
 
 /// An execute answered [`Decision::Pending`], waiting for its termination.
@@ -374,6 +430,8 @@ pub struct ControlledStation<L> {
     config: ServerConfig,
     clock: Box<dyn Clock + Send>,
     offset_ms: i64,
+    /// Whether the synchronised time and the clock disagree on summer time.
+    summer_time_differs: bool,
     groups: Vec<Group>,
     connections: Vec<Connection<L>>,
     next_id: u32,
@@ -410,6 +468,7 @@ impl<L: StationLink> ControlledStation<L> {
             config,
             clock: Box::new(clock),
             offset_ms: 0,
+            summer_time_differs: false,
             groups: Vec::new(),
             connections: Vec::new(),
             next_id: 1,
@@ -449,10 +508,11 @@ impl<L: StationLink> ControlledStation<L> {
     /// The station's time: the clock, corrected by the last accepted clock synchronisation.
     pub fn time(&self) -> Cp56Time2a {
         let now = self.clock.now();
-        if self.offset_ms == 0 {
+        if now.is_invalid() {
             return now;
         }
-        if now.is_invalid() {
+        let now = now.with_summer_time(now.is_summer_time() != self.summer_time_differs);
+        if self.offset_ms == 0 {
             return now;
         }
         now.to_unix_millis()
@@ -470,7 +530,18 @@ impl<L: StationLink> ControlledStation<L> {
 
     /// Sets a point to `value` with an explicit time tag (an event time-stamped at its source).
     pub fn update_at(&mut self, common_address: CommonAddress, ioa: Ioa, value: impl Into<Value>, time: Cp56Time2a) -> Result<(), UpdateError> {
-        let value = value.into();
+        self.set(common_address, ioa, value.into(), time, Cause::SPONTANEOUS)
+    }
+
+    /// The point a command changed: single and double points and step positions report it as
+    /// return information (COT 11), the types the cause is defined for.
+    fn apply_feedback(&mut self, ca: CommonAddress, (ioa, value): (Ioa, Value)) -> Result<(), UpdateError> {
+        let returns = matches!(value.kind(), ValueKind::Single | ValueKind::Double | ValueKind::Step);
+        let time = self.time();
+        self.set(ca, ioa, value, time, if returns { Cause::RETURN_REMOTE } else { Cause::SPONTANEOUS })
+    }
+
+    fn set(&mut self, common_address: CommonAddress, ioa: Ioa, value: Value, time: Cp56Time2a, cause: Cause) -> Result<(), UpdateError> {
         let point = self.database.point_mut(common_address, ioa).ok_or(UpdateError::UnknownPoint { common_address, ioa })?;
         if point.value.kind() != value.kind() {
             return Err(UpdateError::KindMismatch { expected: point.value.kind(), found: value.kind() });
@@ -479,7 +550,7 @@ impl<L: StationLink> ControlledStation<L> {
         point.time = Some(time);
         if point.spontaneous {
             let format = value::event_format(value.kind(), point.format);
-            let event = Buffered { ca: common_address, cause: Cause::SPONTANEOUS, item: Item::Point { ioa, value, time, format } };
+            let event = Buffered { ca: common_address, cause, item: Item::Point { ioa, value, time, format } };
             for g in 0..self.groups.len() {
                 self.push_event(g, event);
             }
@@ -515,6 +586,7 @@ impl<L: StationLink> ControlledStation<L> {
             id,
             link,
             group,
+            confirmations: VecDeque::new(),
             replies: VecDeque::new(),
             cyclic: VecDeque::new(),
             in_flight: VecDeque::new(),
@@ -581,7 +653,7 @@ impl<L: StationLink> ControlledStation<L> {
         };
         let request = pending.request;
         let feedback = if success { handler.feedback(&request, self.database.as_ref()) } else { None };
-        let result = feedback.map_or(Ok(()), |(ioa, value)| self.update(request.common_address, ioa, value).map_err(TerminateError::Feedback));
+        let result = feedback.map_or(Ok(()), |update| self.apply_feedback(request.common_address, update).map_err(TerminateError::Feedback));
         self.mirror(i, &pending.asdu, Cause::ACTIVATION_TERMINATION, !success || result.is_err());
         self.flush_soon = true;
         self.deadline_dirty = true;
@@ -596,7 +668,7 @@ impl<L: StationLink> ControlledStation<L> {
         self.out.push_back(Output::Event(ServerEvent::CommandAbandoned { request }));
     }
 
-    /// ASDUs dropped because they did not decode.
+    /// ASDUs dropped: received ones that did not decode, and replies the link cannot carry.
     pub fn dropped_asdus(&self) -> u64 {
         self.dropped_asdus
     }
@@ -672,10 +744,10 @@ impl<L: StationLink> ControlledStation<L> {
         self.deadline_dirty = true;
         if !self.clock_started {
             self.clock_started = true;
-            if self.database.addresses().into_iter().any(|ca| self.database.points(ca).any(|(_, p)| p.cyclic)) {
+            if self.database.addresses().into_iter().any(|ca| self.database.points(ca).any(|(_, p)| p.cyclic)) && !self.config.cyclic_period.is_zero() {
                 self.next_cyclic = Some(now + self.config.cyclic_period);
             }
-            if let Some(period) = self.config.background_period
+            if let Some(period) = self.config.background_period.filter(|p| !p.is_zero())
                 && self.database.addresses().into_iter().any(|ca| self.database.points(ca).any(|(_, p)| p.background))
             {
                 self.next_background = Some(now + period);
@@ -715,6 +787,12 @@ impl<L: StationLink> ControlledStation<L> {
 
     fn push_event(&mut self, g: usize, event: Buffered) {
         let capacity = self.config.event_capacity.max(1);
+        // Of the events a silent link still queues, the oldest goes, not the new one.
+        if let Some(Group { started: Some(id), .. }) = self.groups.get(g).filter(|grp| grp.pending.is_empty() && grp.in_flight >= capacity)
+            && let Some(i) = self.index(*id)
+        {
+            self.recall(i, |content| matches!(content, Content::Events(_)));
+        }
         let Some(group) = self.groups.get_mut(g) else { return };
         if group.pending.len() + group.in_flight >= capacity {
             group.lost += 1;
@@ -758,6 +836,12 @@ impl<L: StationLink> ControlledStation<L> {
         let (id, g) = (c.id, c.group);
         match event {
             LinkEvent::Started => {
+                if self.groups.get(g).is_some_and(|grp| grp.started == Some(id)) {
+                    // The master reset a 101 link: what it selected before is void.
+                    #[cfg(feature = "file-transfer")]
+                    self.end_file(i, super::TransferOutcome::Disconnected);
+                    self.selections.retain(|_, s| s.connection != id);
+                }
                 let previous = self.groups.get(g).and_then(|grp| grp.started).filter(|p| *p != id);
                 if let Some(previous) = previous
                     && let Some(j) = self.index(previous)
@@ -776,7 +860,7 @@ impl<L: StationLink> ControlledStation<L> {
             LinkEvent::Stopped => {
                 #[cfg(feature = "file-transfer")]
                 self.end_file(i, super::TransferOutcome::Disconnected);
-                self.requeue(i);
+                self.take_back(i, None);
                 if let Some(grp) = self.groups.get_mut(g)
                     && grp.started == Some(id)
                 {
@@ -784,14 +868,17 @@ impl<L: StationLink> ControlledStation<L> {
                 }
                 self.selections.retain(|_, s| s.connection != id);
                 if let Some(c) = self.connections.get_mut(i) {
+                    c.confirmations.clear();
                     c.replies.clear();
                     c.cyclic.clear();
                 }
                 self.out.push_back(Output::Event(ServerEvent::Stopped(id)));
             }
             LinkEvent::Asdu(bytes) => {
-                let started = self.groups.get(g).is_some_and(|grp| grp.started == Some(id));
-                if started {
+                // A balanced 101 master may ask before this station's own half is up; the
+                // replies wait for it.
+                let serves = self.groups.get(g).is_some_and(|grp| grp.started.is_none_or(|started| started == id));
+                if serves {
                     self.on_asdu(i, &bytes, handler);
                 }
             }
@@ -800,7 +887,7 @@ impl<L: StationLink> ControlledStation<L> {
             LinkEvent::Closed(reason) => {
                 #[cfg(feature = "file-transfer")]
                 self.end_file(i, super::TransferOutcome::Disconnected);
-                self.requeue(i);
+                self.take_back(i, None);
                 if let Some(grp) = self.groups.get_mut(g)
                     && grp.started == Some(id)
                 {
@@ -815,6 +902,7 @@ impl<L: StationLink> ControlledStation<L> {
                 }
                 if let Some(c) = self.connections.get_mut(i) {
                     c.closed = true;
+                    c.confirmations.clear();
                     c.replies.clear();
                     c.cyclic.clear();
                 }
@@ -827,12 +915,8 @@ impl<L: StationLink> ControlledStation<L> {
         let Some(c) = self.connections.get_mut(i) else { return };
         let mut released = 0usize;
         for _ in 0..count {
-            let position = match class {
-                None => (!c.in_flight.is_empty()).then_some(0),
-                Some(class) => c.in_flight.iter().position(|(k, _)| *k == class),
-            };
-            let Some((_, entry)) = position.and_then(|p| c.in_flight.remove(p)) else { break };
-            if let InFlight::Events(events) = entry {
+            let Some(entry) = c.oldest(class).and_then(|p| c.in_flight.remove(p)) else { break };
+            if let Content::Events(events) = entry.content {
                 released += events.len();
             }
         }
@@ -841,88 +925,140 @@ impl<L: StationLink> ControlledStation<L> {
         }
     }
 
-    /// The link gave up on its oldest ASDU of `class`: its events go back to the head of the
-    /// buffer, to be sent again.
+    /// The link gave up on its oldest ASDU of `class`. It and everything the link has not begun
+    /// to transmit go back to the queues they came from, so the order stays.
     fn unconfirmed(&mut self, i: usize, class: Option<Class>) {
-        let Some(c) = self.connections.get_mut(i) else { return };
-        let position = match class {
-            None => (!c.in_flight.is_empty()).then_some(0),
-            Some(class) => c.in_flight.iter().position(|(k, _)| *k == class),
-        };
-        let Some((_, InFlight::Events(events))) = position.and_then(|p| c.in_flight.remove(p)) else { return };
-        let Some(grp) = self.groups.get_mut(c.group) else { return };
-        grp.in_flight = grp.in_flight.saturating_sub(events.len());
-        for e in events.into_iter().rev() {
-            grp.pending.push_front(e);
+        if let Some(lost) = self.connections.get(i).and_then(|c| c.oldest(class)) {
+            self.take_back(i, Some(lost));
         }
     }
 
-    /// Puts the unacknowledged events of connection `i` back at the head of its group's
-    /// buffer, oldest first.
-    fn requeue(&mut self, i: usize) {
+    /// Puts what connection `i` submitted back at the head of its queues: everything if the
+    /// link is down, or `lost` and what the link has not begun to transmit.
+    fn take_back(&mut self, i: usize, lost: Option<usize>) {
         let Some(c) = self.connections.get_mut(i) else { return };
         let Some(grp) = self.groups.get_mut(c.group) else { return };
-        for (_, entry) in c.in_flight.drain(..).rev() {
-            if let InFlight::Events(events) = entry {
-                grp.in_flight = grp.in_flight.saturating_sub(events.len());
-                for e in events.into_iter().rev() {
-                    grp.pending.push_front(e);
-                }
+        let submitted = core::mem::take(&mut c.in_flight);
+        for (n, entry) in submitted.into_iter().enumerate().rev() {
+            let withdrawn = Some(n) != lost && c.link.withdraw(&entry.bytes);
+            if lost.is_some_and(|l| l != n) && !withdrawn {
+                c.in_flight.push_front(entry);
+                continue;
             }
+            c.put_back(grp, entry);
         }
     }
 
-    /// Submits replies, then events (on the group's started connection), then cyclic data.
-    /// True if anything was submitted.
+    /// Submits confirmations, then replies, then events (on the group's started connection),
+    /// then file segments, then cyclic data. True if anything was submitted.
     fn flush(&mut self, i: usize) -> bool {
-        let now = self.now;
         let mut any = false;
         loop {
             let Some(c) = self.connections.get_mut(i) else { return any };
             if !c.link.is_started() {
                 return any;
             }
-            if let Some(reply) = c.replies.front() {
-                if c.link.submit(&reply.bytes, Class::One, now).is_err() {
-                    return any;
+            if c.link.can_send(Class::One) {
+                if let Some(bytes) = c.confirmations.pop_front() {
+                    self.submit(i, InFlight { class: Class::One, bytes, content: Content::Confirmation });
+                } else if let Some(Reply { bytes, bulk, terminates }) = c.replies.pop_front() {
+                    self.submit(i, InFlight { class: Class::One, bytes, content: Content::Reply { bulk, terminates } });
+                } else if self.sends_events(i) {
+                    self.send_events(i);
+                } else if !self.next_file_segment(i) {
+                    return self.send_scan(i) || any;
                 }
-                c.replies.pop_front();
-                c.in_flight.push_back((Class::One, InFlight::Other));
                 any = true;
-                continue;
+            } else {
+                let c = &*c;
+                let waiting = !c.confirmations.is_empty() || !c.replies.is_empty() || self.sends_events(i);
+                return !waiting && self.send_scan(i) || any;
             }
-            let (id, g) = (c.id, c.group);
-            #[cfg(feature = "file-transfer")]
-            if c.link.can_send(Class::One) && self.queue_file_segment(i) {
-                continue;
-            }
-            if self.groups.get(g).is_some_and(|grp| grp.started == Some(id) && !grp.pending.is_empty()) {
-                if self.connections.get(i).is_some_and(|c| c.link.can_send(Class::One)) && self.send_events(i) {
-                    any = true;
-                    continue;
-                }
-                return any;
-            }
-            let Some(c) = self.connections.get_mut(i) else { return any };
-            if let Some((_, bytes)) = c.cyclic.front() {
-                if c.link.submit(bytes, Class::Two, now).is_err() {
-                    return any;
-                }
-                c.cyclic.pop_front();
-                c.in_flight.push_back((Class::Two, InFlight::Other));
-                any = true;
-                continue;
-            }
-            return any;
         }
     }
 
-    /// Packs the head of the group's buffer into one ASDU and submits it.
-    fn send_events(&mut self, i: usize) -> bool {
+    /// Whether connection `i` has buffered events to send.
+    fn sends_events(&self, i: usize) -> bool {
+        self.connections.get(i).is_some_and(|c| self.groups.get(c.group).is_some_and(|grp| grp.started == Some(c.id) && !grp.pending.is_empty()))
+    }
+
+    #[cfg(feature = "file-transfer")]
+    fn next_file_segment(&mut self, i: usize) -> bool {
+        self.queue_file_segment(i)
+    }
+
+    #[cfg(not(feature = "file-transfer"))]
+    #[allow(clippy::unused_self)]
+    fn next_file_segment(&mut self, _: usize) -> bool {
+        false
+    }
+
+    /// Submits the cyclic and background data the link takes; true if there was any.
+    fn send_scan(&mut self, i: usize) -> bool {
+        let mut any = false;
+        while let Some(c) = self.connections.get_mut(i)
+            && c.link.can_send(Class::Two)
+            && let Some(scan) = c.cyclic.pop_front()
+        {
+            let points: Vec<_> = scan.points.iter().filter_map(|ioa| Some((*ioa, self.database.point(scan.ca, *ioa)?.value))).collect();
+            for bytes in self.encode_points(&self.profile_of(i), scan.ca, Cot::new(scan.cause), &points) {
+                self.submit(i, InFlight { class: Class::Two, bytes, content: Content::Scan(scan.clone()) });
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Takes back the scans the link has not begun to transmit: the event about to be submitted
+    /// may be newer than they are, and is asked for first.
+    fn recall_scans(&mut self, i: usize) {
+        self.recall(i, |content| matches!(content, Content::Scan(_)));
+    }
+
+    /// Takes back what of the chosen content the link has not begun to transmit.
+    fn recall(&mut self, i: usize, chosen: fn(&Content) -> bool) {
+        let Some(c) = self.connections.get_mut(i) else { return };
+        let Some(grp) = self.groups.get_mut(c.group) else { return };
+        let submitted = core::mem::take(&mut c.in_flight);
+        for entry in submitted.into_iter().rev() {
+            if chosen(&entry.content) && c.link.withdraw(&entry.bytes) {
+                c.put_back(grp, entry);
+            } else {
+                c.in_flight.push_front(entry);
+            }
+        }
+    }
+
+    /// Hands `entry` to the link. What the link can never carry is dropped and counted, so it
+    /// does not block what follows.
+    fn submit(&mut self, i: usize, entry: InFlight) {
+        let Some(c) = self.connections.get_mut(i) else { return };
+        let Some(grp) = self.groups.get_mut(c.group) else { return };
+        let events = if let Content::Events(events) = &entry.content { events.len() } else { 0 };
+        match c.link.submit(&entry.bytes, entry.class, self.now) {
+            Ok(()) => {
+                grp.in_flight += events;
+                c.in_flight.push_back(entry);
+            }
+            Err(_) if events > 0 => grp.lost += events,
+            Err(_) => self.dropped_asdus = self.dropped_asdus.saturating_add(1),
+        }
+    }
+
+    /// The profile, with ASDUs no longer than the link of connection `i` carries.
+    fn profile_of(&self, i: usize) -> Profile {
         let profile = self.config.profile;
-        let Some(c) = self.connections.get_mut(i) else { return false };
-        let Some(grp) = self.groups.get_mut(c.group) else { return false };
-        let Some(first) = grp.pending.front().copied() else { return false };
+        let link = self.connections.get(i).map_or(usize::from(u8::MAX), |c| c.link.max_asdu_len());
+        profile.with_max_asdu_len(profile.max_asdu_len.min(u8::try_from(link).unwrap_or(u8::MAX)))
+    }
+
+    /// Packs the head of the group's buffer into one ASDU and submits it.
+    fn send_events(&mut self, i: usize) {
+        self.recall_scans(i);
+        let profile = self.profile_of(i);
+        let Some(c) = self.connections.get_mut(i) else { return };
+        let Some(grp) = self.groups.get_mut(c.group) else { return };
+        let Some(first) = grp.pending.front().copied() else { return };
         let (asdu, n) = match (first.item, first.key()) {
             (Item::EndOfInit(coi), _) => (Asdu::new(first.ca, first.cause, InformationObject::new(Ioa(0), coi)), 1),
             (Item::Point { value, format, .. }, Some(key)) => {
@@ -941,24 +1077,19 @@ impl<L: StationLink> ControlledStation<L> {
                     // A kind with no type in this format cannot be sent: drop it.
                     grp.pending.pop_front();
                     grp.lost += 1;
-                    return true;
+                    return;
                 };
                 (Asdu::new(first.ca, first.cause, objects), n)
             }
-            (Item::Point { .. }, None) => return false,
+            (Item::Point { .. }, None) => return,
         };
         let Ok(bytes) = asdu.to_vec(&profile) else {
             grp.pending.pop_front();
             grp.lost += 1;
-            return true;
+            return;
         };
-        if c.link.submit(&bytes, Class::One, self.now).is_err() {
-            return false;
-        }
         let events: Vec<Buffered> = grp.pending.drain(..n.min(grp.pending.len())).collect();
-        grp.in_flight += events.len();
-        c.in_flight.push_back((Class::One, InFlight::Events(events)));
-        true
+        self.submit(i, InFlight { class: Class::One, bytes, content: Content::Events(events) });
     }
 
     fn cyclic_and_background(&mut self, now: Instant) {
@@ -975,30 +1106,29 @@ impl<L: StationLink> ControlledStation<L> {
     }
 
     fn queue_scan(&mut self, cause: Cause, select: fn(&super::database::PointEntry) -> bool) {
-        let mut asdus = Vec::new();
+        let mut scans = Vec::new();
+        // One encoding serves every connection, so the shortest link decides.
+        let Some(profile) = (0..self.connections.len()).map(|i| self.profile_of(i)).min_by_key(|p| p.max_asdu_len) else { return };
         for ca in self.database.addresses() {
             let points: Vec<(Ioa, Value)> = self.database.points(ca).filter(|(_, p)| select(p)).map(|(ioa, p)| (ioa, p.value)).collect();
-            asdus.extend(self.encode_points(ca, Cot::new(cause), &points));
+            for run in value_runs(&profile, &points) {
+                scans.push(Scan { cause, ca, points: run.iter().map(|(ioa, _)| *ioa).collect() });
+            }
         }
         // A line too slow for the period skips scans instead of queuing them.
-        for c in self.connections.iter_mut().filter(|c| c.link.is_started() && c.cyclic.iter().all(|(queued, _)| *queued != cause)) {
-            c.cyclic.extend(asdus.iter().map(|bytes| (cause, bytes.clone())));
+        for c in self.connections.iter_mut().filter(|c| c.link.is_started() && c.cyclic.iter().all(|queued| queued.cause != cause)) {
+            c.cyclic.extend(scans.iter().cloned());
         }
     }
 
     /// Encodes `points` (values without time tags) into as few ASDUs as fit, one type each.
-    fn encode_points(&self, ca: CommonAddress, cot: Cot, points: &[(Ioa, Value)]) -> Vec<Vec<u8>> {
-        let profile = &self.config.profile;
+    fn encode_points(&self, profile: &Profile, ca: CommonAddress, cot: Cot, points: &[(Ioa, Value)]) -> Vec<Vec<u8>> {
         let time = self.time();
         let mut asdus = Vec::new();
-        let mut rest = points;
-        while let Some(((_, first), _)) = rest.split_first() {
+        for run in value_runs(profile, points) {
+            let Some((_, first)) = run.first() else { continue };
             let kind = first.kind();
-            let format = if value::has_untimed_type(kind) { TimeFormat::None } else { TimeFormat::Cp56 };
-            let max = max_objects(profile, kind, format);
-            let n = rest.iter().take(max).take_while(|(_, v)| v.kind() == kind).count().max(1);
-            let (run, tail) = rest.split_at(n.min(rest.len()));
-            rest = tail;
+            let format = scan_format(kind);
             let items: Vec<(Ioa, Value, Cp56Time2a)> = run.iter().map(|(ioa, v)| (*ioa, *v, time)).collect();
             if let Some(objects) = value::pack(kind, format, &items)
                 && let Ok(bytes) = Asdu::new(ca, cot, objects).to_vec(profile)
@@ -1045,13 +1175,17 @@ impl<L: StationLink> ControlledStation<L> {
     fn mirror(&mut self, i: usize, asdu: &Asdu, cause: Cause, negative: bool) {
         let mut m = asdu.clone();
         m.cot = Cot { cause, negative, ..asdu.cot };
-        self.reply(i, &m);
+        if let Ok(bytes) = m.to_vec(&self.config.profile)
+            && let Some(c) = self.connections.get_mut(i)
+        {
+            c.confirmations.push_back(bytes);
+        }
     }
 
     fn on_asdu(&mut self, i: usize, bytes: &[u8], handler: &mut dyn CommandHandler) {
         if let Some(c) = self.connections.get_mut(i)
-            && c.replies.len() >= MAX_REPLIES
-            && c.replies.iter().filter(|r| !r.bulk).count() >= MAX_REPLIES
+            && c.confirmations.len() + c.replies.len() >= MAX_REPLIES
+            && c.confirmations.len() + c.replies.iter().filter(|r| !r.bulk).count() >= MAX_REPLIES
         {
             return c.link.close();
         }
@@ -1075,9 +1209,8 @@ impl<L: StationLink> ControlledStation<L> {
             if !canonical || asdu.cot.negative || broadcast {
                 return self.mirror(i, &asdu, Cause::UNKNOWN_CAUSE, true);
             }
-            let profile = self.config.profile;
-            let Some(c) = self.connections.get(i) else { return };
-            let per_frame = usize::from(profile.max_asdu_len).min(c.link.max_asdu_len()).saturating_sub(profile.header_len()) / (profile.ioa.octets() + 13);
+            let profile = self.profile_of(i);
+            let per_frame = usize::from(profile.max_asdu_len).saturating_sub(profile.header_len()) / (profile.ioa.octets() + 13);
             if per_frame == 0 || !profile.permits(TypeId::F_DR_TA_1) {
                 return self.mirror(i, &asdu, Cause::REQUEST, true);
             }
@@ -1114,6 +1247,9 @@ impl<L: StationLink> ControlledStation<L> {
         }
         let may_broadcast = matches!(type_id, TypeId::C_IC_NA_1 | TypeId::C_CI_NA_1 | TypeId::C_CS_NA_1 | TypeId::C_RP_NA_1);
         let is_command = matches!(type_id.0, 45..=51 | 58..=64) && asdu.len() == 1;
+        if asdu.cot.negative && !is_command {
+            return self.mirror(i, &asdu, Cause::UNKNOWN_CAUSE, true);
+        }
         if !(known_ca || broadcast && may_broadcast || is_command) {
             return self.mirror(i, &asdu, Cause::UNKNOWN_COMMON_ADDRESS, true);
         }
@@ -1177,7 +1313,7 @@ impl<L: StationLink> ControlledStation<L> {
                 .filter(|(_, p)| value::has_untimed_type(p.value.kind()))
                 .map(|(ioa, p)| (ioa, p.value))
                 .collect();
-            let replies = self.encode_points(ca, Cot { cause, negative: false, ..asdu.cot }, &points);
+            let replies = self.encode_points(&self.profile_of(i), ca, Cot { cause, negative: false, ..asdu.cot }, &points);
             self.reply_interrogation(i, &confirmation, replies);
         }
     }
@@ -1224,7 +1360,7 @@ impl<L: StationLink> ControlledStation<L> {
                 }
             }
             let cause = group.and_then(Cause::requested_by_counter_group).unwrap_or(Cause::REQUESTED_BY_GENERAL_COUNTER);
-            let replies = self.encode_points(ca, Cot { cause, negative: false, ..asdu.cot }, &values);
+            let replies = self.encode_points(&self.profile_of(i), ca, Cot { cause, negative: false, ..asdu.cot }, &values);
             self.reply_interrogation(i, &confirmation, replies);
         }
     }
@@ -1266,6 +1402,7 @@ impl<L: StationLink> ControlledStation<L> {
             && handler.clock_sync(time) == Decision::Accept
         {
             self.offset_ms = offset;
+            self.summer_time_differs = time.is_summer_time() != self.clock.now().is_summer_time();
             self.out.push_back(Output::Event(ServerEvent::ClockSynchronized { connection, time }));
             true
         } else {
@@ -1299,8 +1436,11 @@ impl<L: StationLink> ControlledStation<L> {
         let test = asdu.cot.test;
         let accepted = test || handler.reset_process(asdu.common_address, qrp) == Decision::Accept;
         if accepted && !test && qrp == ResetProcess::EVENT_BUFFER {
-            for g in &mut self.groups {
-                g.pending.clear();
+            // The requester's buffer only: the other groups belong to other masters.
+            if let Some(grp) = self.connections.get(i).map(|c| c.group).and_then(|g| self.groups.get_mut(g)) {
+                let before = grp.pending.len();
+                grp.pending.retain(|e| matches!(e.item, Item::EndOfInit(_)));
+                grp.lost += before - grp.pending.len();
             }
         }
         self.mirror(i, asdu, Cause::ACTIVATION_CON, !accepted);
@@ -1369,7 +1509,7 @@ impl<L: StationLink> ControlledStation<L> {
         if !self.database.has_common_address(ca) {
             return confirm(self, Cause::UNKNOWN_COMMON_ADDRESS, true);
         }
-        if cause != Cause::ACTIVATION && cause != Cause::DEACTIVATION {
+        if asdu.cot.negative || cause != Cause::ACTIVATION && cause != Cause::DEACTIVATION {
             return confirm(self, Cause::UNKNOWN_CAUSE, true);
         }
         let Some((kind, mode)) = self.database.command_at(ca, ioa) else {
@@ -1382,7 +1522,8 @@ impl<L: StationLink> ControlledStation<L> {
         let selection = self.selections.get(&(ca, ioa)).copied().filter(|s| s.deadline > now);
         // Test and real commands do not see each other's selections.
         let live = selection.filter(|s| s.test == test);
-        let matches = live.is_some_and(|s| s.connection == connection && s.type_id == type_id && s.originator == originator && s.command == request.command);
+        let matches =
+            live.is_some_and(|s| s.connection == connection && s.type_id == type_id && s.originator == originator && s.command.same_as(&request.command));
         if cause == Cause::DEACTIVATION {
             if matches {
                 self.selections.remove(&(ca, ioa));
@@ -1440,10 +1581,13 @@ impl<L: StationLink> ControlledStation<L> {
         }
         match handler.execute(&request, self.database.as_ref()) {
             Decision::Accept => {
-                let accepted = handler.feedback(&request, self.database.as_ref()).is_none_or(|(ioa, value)| self.update(ca, ioa, value).is_ok());
-                decide(self, Decision::from(accepted));
-                if accepted {
-                    self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, false);
+                // It has been operated, so it is confirmed; only its termination can still fail.
+                decide(self, Decision::Accept);
+                let feedback = handler.feedback(&request, self.database.as_ref());
+                let result = feedback.map_or(Ok(()), |update| self.apply_feedback(ca, update));
+                self.mirror(i, asdu, Cause::ACTIVATION_TERMINATION, result.is_err());
+                if let Err(error) = result {
+                    self.out.push_back(Output::Event(ServerEvent::FeedbackFailed { request, error }));
                 }
             }
             Decision::Pending => {
@@ -1465,6 +1609,24 @@ impl<L: StationLink> ControlledStation<L> {
     fn targets(&self, ca: CommonAddress) -> Vec<CommonAddress> {
         if ca.0 == self.config.profile.ca.max() { self.database.addresses() } else { alloc::vec![ca] }
     }
+}
+
+/// The format of a value that is not an event: without a time tag where the kind has such a type.
+fn scan_format(kind: ValueKind) -> TimeFormat {
+    if value::has_untimed_type(kind) { TimeFormat::None } else { TimeFormat::Cp56 }
+}
+
+/// Splits `points` into the runs that fit one ASDU of `profile` each.
+fn value_runs<'a>(profile: &'a Profile, points: &'a [(Ioa, Value)]) -> impl Iterator<Item = &'a [(Ioa, Value)]> {
+    let mut rest = points;
+    core::iter::from_fn(move || {
+        let kind = rest.first()?.1.kind();
+        let max = max_objects(profile, kind, scan_format(kind));
+        let n = rest.iter().take(max).take_while(|(_, v)| v.kind() == kind).count();
+        let (run, tail) = rest.split_at(n);
+        rest = tail;
+        Some(run)
+    })
 }
 
 /// The most objects of `kind` in `format` one ASDU of `profile` can carry.

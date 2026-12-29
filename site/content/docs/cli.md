@@ -67,8 +67,11 @@ failure, and 2 for usage errors.
 | `pcap` | `--port`, `--summary`, `--profile` | Choose server ports, show totals or select ASDU defaults. |
 | `client` | `--ca`, `--timeout`, `--ca-width`, `--cot`, `--ioa`, `--profile` | Address a station, bound procedure waits or configure field widths. |
 | `client` | `--tls CA CERT KEY`, `--tls-server-name NAME` | Configure mutual TLS and the expected station identity. |
+| `client gi`, `client ci` | `--group N` | Read one interrogation group (1–16) or counter group (1–4). |
+| `client watch` | `--no-gi`, `--for DURATION` | Skip the first interrogation or stop after a while. |
 | `client get` | `--output PATH`, `--max-bytes N` | Save a verified record to a new file and limit its size. |
 | `client cmd` | `--direct`, `--time` | Skip the select or send the time-tagged command type. |
+| `serial-monitor` | `--baud`, `--parity`, `--link-addr`, `--cot`, `--ca`, `--ioa` | Match the line and its field widths. |
 | `sim` | `--demo` or `--points FILE` | Choose the initial process image. |
 | `sim` | `--check`, `--preview IOA KIND VALUE` | Validate the image or predict one command offline. |
 | `sim` | `--bind`, `--seed`, `--tz ZONE` | Select a listening socket, reproduce simulated point changes or publish local station time. |
@@ -85,7 +88,7 @@ iec60870 --json pcap session.pcapng --port 2404 --port 12404
 
 The default server port is 2404. Supplying ports replaces the default. Use `--cot`, `--ca` and `--ioa` when the capture uses custom address widths. JSON lines carry `kind` values of `apdu`, `connection` and `capture`. Add `--summary` to omit individual frames. Capture totals count all packets in the file.
 
-The outer record’s `t` is elapsed capture time in seconds from the first timestamped packet. Inside decoded objects, `time_text` is the station reading; `--tz ZONE` adds its UTC `time`. A frame is timestamped when enough data becomes available to decode it. Simple packet blocks have no timestamp and appear as `null` in JSON. Retransmissions contribute only fresh bytes. When a gap persists to the queue limit, connection close or end of file, decoding resumes at the next recognizable frame. A missing STARTDT confirmation can indicate that recording began after the session started.
+The outer record’s `t` is elapsed capture time in seconds from the first timestamped packet. Inside decoded objects, `time_text` is the station reading; `--tz ZONE` adds its UTC `time`. A frame is timestamped when enough data becomes available to decode it. After a gap, decoding resumes at the next recognizable frame. A missing STARTDT confirmation can indicate that recording began after the session started.
 
 Files are limited to 512 MiB, packets to 256 KiB, sessions to 1,024 and queued segments to 64 per direction. The final record counts fragments, truncated packets, unsupported link types and packets excluded by the session limit (`dropped_connection_packets`). IP fragments are skipped. Endpoints are displayed numerically and inspection operates entirely on the local file.
 
@@ -146,9 +149,9 @@ iec60870 sim --demo
 iec60870 --json sim --points examples/demo-bay.toml --bind 127.0.0.1:0 --seed 42
 ```
 
-The default address is `127.0.0.1:2404`. Port `0` asks the operating system for an available port. With an explicit non-loopback address, the startup record flags network exposure. Configuration errors are reported before binding. [Rust listener documentation](https://doc.rust-lang.org/std/net/struct.TcpListener.html#method.bind)
+The default address is `127.0.0.1:2404`. Port `0` asks the operating system for an available port. With an explicit non-loopback address, the startup record flags network exposure. Configuration errors are reported before binding.
 
-The demo has 15 monitored points. General interrogation returns 14 of them. The energy counter at IOA 4100 is available through counter interrogation. An accepted execute updates its linked status point. Selecting a command leaves the status unchanged. The demo tap changer clamps feedback to positions 1 through 19 using `step_range = [1, 19]` on its step command. Numeric walks follow per-point sequences. Reuse a seed to reproduce the sequence of values for each point.
+The demo has 15 monitored points. General interrogation returns 14 of them. The energy counter at IOA 4100 is available through counter interrogation. An accepted execute updates its linked status point. Selecting a command leaves the status unchanged. `step_range = [1, 19]` on a step command limits its feedback. Reuse a seed to reproduce the values.
 
 JSON output begins with a `listening` record. `connection`, `command` and `clock` records include the originating socket address. A command record includes its phase, decision, CA and IOA. A `closed` record retains its peer address after disconnection. `events_lost` counts dropped station data events in a redundancy group. `log_gap` reports how many notifications a slow log reader missed from the server's 1,024-entry queue.
 
@@ -233,7 +236,7 @@ iec60870 client 127.0.0.1 --ca 1 clock
 # CA 1 confirmed utc clock synchronization
 ```
 
-The client samples the host’s wall clock, in UTC or in the station’s `--tz ZONE`, and waits for the addressed station to confirm the request. Time-tagged commands use the same clock. The simulator applies the offset to its own time tags. Its host clock stays unchanged.
+The client samples the host’s wall clock, in UTC or in the station’s `--tz ZONE`, and waits for the addressed station to confirm the request. Time-tagged commands use the same clock. The simulator applies the offset to its own time tags.
 
 With `--json`, success produces one record, for example `{"kind":"done","action":"clock","ca":1,"seconds":0.002}`. A broadcast address exits with status 2 before connecting. A negative station reply exits with status 3. A connection or confirmation timeout exits with status 4.
 
@@ -254,7 +257,7 @@ iec60870 client 127.0.0.1 cmd 5002 step up --direct --time
 | Option | Effect |
 |---|---|
 | `--direct` | Execute without a select. `bits` is always direct. |
-| `--time` | Send the time-tagged type (58–64) with the host's UTC time. |
+| `--time` | Send the time-tagged type (58–64) with the host's time, in UTC or the `--tz` zone. |
 
 The default is select-before-operate. The client validates the value, then announces the type, command, address and mode on stderr before it connects. It prints one line per step: `selected`, `confirmed` and `terminated`. A direct command has no `selected` step. With `--json`, each step is a record such as `{"kind":"step","action":"cmd","ca":1,"ioa":5000,"command":"double OFF","type_id":46,"mode":"sbo","step":"terminated","seconds":0.001}`.
 
@@ -268,7 +271,7 @@ A negative confirmation prints a `refused` step with the cause (`cause` and `cau
 dumpcap -p -i lo0 -f 'tcp port 2404' -a duration:5 -w - | iec60870 --json pcap -
 ```
 
-Dumpcap reports capture statistics and any available kernel drop counts on stderr. The CLI reports TCP gaps, truncated packets and packets discarded at its connection limit. Zero gaps in the CLI do not prove a lossless capture. In scripts, set `pipefail` to catch capture permission errors. [Dumpcap manual](https://www.wireshark.org/docs/man-pages/dumpcap.html)
+The CLI reports TCP gaps, truncated packets and packets discarded at its connection limit. Zero gaps do not prove a lossless capture. In scripts, set `pipefail` to catch capture permission errors.
 
 ## Monitor a serial tap
 
@@ -279,4 +282,4 @@ iec60870 --json serial-monitor /dev/ttyUSB0 --baud 19200 --parity even --link-ad
 iec60870 --json serial-monitor - < frames.ft12
 ```
 
-Set `--cot`, `--ca` and `--ioa` to the ASDU field widths for the line. `--link-addr` selects zero, one or two link-address octets. macOS pseudo-terminals use `--baud 0`. Binary stdin also works in a CLI-only build. Bad frames produce a diagnostic and a failed exit status. Clean pipe EOF succeeds, a partial frame at EOF fails, and device disconnection ends the monitor with an error. A serial adapter can only report the bytes and arrival timing exposed by its driver.
+Set `--cot`, `--ca` and `--ioa` to the ASDU field widths for the line. `--link-addr` selects zero, one or two link-address octets. macOS pseudo-terminals use `--baud 0`. Binary stdin also works in a CLI-only build. Bad frames produce a diagnostic and a failed exit status. Clean pipe EOF succeeds, a partial frame at EOF fails, and device disconnection ends the monitor with an error.

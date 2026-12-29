@@ -1,10 +1,10 @@
 //! The one interface every protocol core offers, and the runners that drive it over a byte
 //! stream.
 //!
-//! A core — the 104 link `Cs104Link`, and the 101 link and the
-//! stations as they arrive — implements [`Protocol`]: it is fed the bytes that arrived and
-//! the current [`Instant`], and yields [`Output`]s: bytes to transmit, events for the
-//! application, and the deadline at which it next wants [`handle_timeout`](Protocol::handle_timeout).
+//! A core — a link such as `Cs104Link` or `Cs101Link`, a `ControllingStation`, a
+//! `LinkedStation` — implements [`Protocol`]: it is fed the bytes that arrived and the
+//! current [`Instant`], and yields [`Output`]s: bytes to transmit, events for the application,
+//! and the deadline at which it next wants [`handle_timeout`](Protocol::handle_timeout).
 //! It never touches a socket or a clock.
 //!
 //! A runner owns the transport and the clock and does the loop: write what the core

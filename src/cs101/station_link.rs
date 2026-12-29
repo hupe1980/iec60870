@@ -66,8 +66,10 @@ impl StationLink for Cs101Link {
         }
     }
 
+    /// While fewer than two wait: enough to answer the next poll and announce another, and the
+    /// rest stays with the station, which can still reorder it.
     fn can_send(&self, c: Class) -> bool {
-        Cs101Link::can_send(self, c)
+        Cs101Link::can_send(self, c) && self.default_station().is_ok_and(|s| self.queued(s, c) < 2)
     }
 
     fn submit(&mut self, asdu: &[u8], c: Class, now: Instant) -> Result<(), LinkError> {

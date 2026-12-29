@@ -320,12 +320,18 @@ fn our_client_runs_every_procedure_against_lib60870_server() {
     assert_eq!(client.read(CA, Ioa(200)).unwrap().value, Value::from(21.5f32));
     client.clock_sync(CA).unwrap();
     client.test_command(CA).unwrap();
-    client.command(CA, Ioa(5000), Command::single(true)).unwrap().wait().unwrap();
-    let steps: Vec<String> =
-        client.select_and_execute(CA, Ioa(5001), Command::double(DoublePointValue::On)).unwrap().map(|s| format!("{:?}", s.unwrap())).collect();
-    assert_eq!(steps, ["Selected", "Confirmed", "Completed"]);
-    client.command(CA, Ioa(5002), Command::setpoint_float(3.5)).unwrap().wait().unwrap();
-    match client.command(CA, Ioa(7000), Command::single(true)).unwrap().wait() {
+    client.command(CA, Ioa(5000), Command::single(true)).unwrap();
+    client.select_and_execute(CA, Ioa(5001), Command::double(DoublePointValue::On)).unwrap();
+    client.select(CA, Ioa(5001), Command::double(DoublePointValue::Off)).unwrap();
+    client.cancel_select(CA, Ioa(5001), Command::double(DoublePointValue::Off)).unwrap();
+    // A station that knows no deactivation of commands.
+    client.select(CA, Ioa(5003), Command::setpoint_scaled(7)).unwrap();
+    match client.cancel_select(CA, Ioa(5003), Command::setpoint_scaled(7)) {
+        Err(Error::Negative { cot }) => assert_eq!(cot.cause, Cause::UNKNOWN_CAUSE),
+        other => panic!("{other:?}"),
+    }
+    client.command(CA, Ioa(5002), Command::setpoint_float(3.5)).unwrap();
+    match client.command(CA, Ioa(7000), Command::single(true)) {
         Err(Error::Negative { cot }) => assert_eq!(cot.cause, Cause::UNKNOWN_IOA),
         other => panic!("{other:?}"),
     }
@@ -357,7 +363,7 @@ fn our_client_runs_every_procedure_against_lib60870_server() {
     #[cfg(feature = "file-transfer")]
     assert!(rest.lines().any(|line| line == "DOWNLOAD 1"), "missing final file acknowledgment: {rest}");
     assert_eq!(rest.matches("GI 20").count(), 2, "two general interrogations: {rest}");
-    for want in ["GI 21", "CI 5", "READ 200", "CLOCK", "COMMAND 45 5000 0", "COMMAND 46 5001 1", "COMMAND 46 5001 0", "COMMAND 50 5002 0"] {
+    for want in ["GI 21", "CI 5", "READ 200", "CLOCK", "COMMAND 45 5000 0", "COMMAND 46 5001 1", "COMMAND 46 5001 0", "DESELECT 5001", "COMMAND 50 5002 0"] {
         assert!(rest.contains(want), "lib60870-C did not see {want}: {rest}");
     }
 }

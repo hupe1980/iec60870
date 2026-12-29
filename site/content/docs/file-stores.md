@@ -1,7 +1,9 @@
 +++
-title = "IEC 104 file transfer"
+title = "List and download IEC 104 station files in Rust"
 description = "Publish, list and download station files such as disturbance records over IEC 60870-5-104 and -101."
 weight = 6
+[extra]
+nav_title = "File transfer"
 +++
 
 ## Identify a record
@@ -47,34 +49,30 @@ for file in client.files(station)? {
 }
 ```
 
-A blocking client retains unrelated station events for later polling by default. For a one-shot file query on a busy station, call `client.set_event_buffering(false)` before starting the session to skip those events. The CLI does this for `files` and `get`.
+`AsyncClient` and `Session` have the same methods; await them. Without I/O, use `ControllingStation::directory`, which answers with `Event::Directory`.
 
-With a connected and started `AsyncClient`, use `client.files(station).await?`. The sans-I/O equivalent is `ControllingStation::directory`, which emits `Event::Directory` when the final entry arrives.
-
-A request lists one common address. An empty catalog at a known station returns an empty vector. An unknown address returns a negative confirmation. Replies can span multiple frames, with the last-file bit set on the final record. Each listing supports up to 4,096 records. An interrupted or oversized response returns an error.
+A request lists one common address, up to 4,096 records. An empty catalog gives an empty vector, an unknown address `Error::Negative`.
 
 ## Download a record
 
-Use the IOA and file name from a directory entry to retrieve its bytes. The Tokio client accepts the same arguments and returns the bytes when awaited.
+Use the IOA and file name from a directory entry.
 
 ```rust
 let bytes = client.download(station, file.ioa, file.name)?;
 ```
 
-Both roles check file and section lengths. The client retries a section once on a checksum mismatch and returns the file after it verifies the final checksum. A failure returns a station error. Configure `ClientConfig::files.max_length` for the memory available to your application. The default is 16,777,215 bytes. Each connection can select one file at a time. By default the server sends 65,536-byte sections and expires idle selections after 30 seconds.
+Lengths and checksums are verified before the bytes are returned; a section with a wrong checksum is asked for once more. `ClientConfig::files.max_length` limits the memory (default 16,777,215 bytes). A connection transfers one file at a time.
 
 ### Cancel a download
 
-A Tokio caller can put a time budget around a download. If the deadline expires, Tokio drops the pending future. The client releases its local request and queues the IEC file-deactivation message. Continue driving the client to send it. Peer cleanup depends on the outstation’s support for deactivation. Before selecting another file on the same connection after local cancellation or timeout, the client waits for a test-command confirmation. This relies on the peer sending earlier file replies before its test confirmation. Use a new connection with a peer that reorders those replies. If the peer does not support the profile’s test command, reconnect before retrying.
+Drop the future, for example with a timeout. The client deactivates the transfer at the outstation and stays usable.
 
 ```rust
-let result = tokio::time::timeout(
-    std::time::Duration::from_secs(5),
-    client.download(station, file.ioa, file.name),
-).await;
+let budget = std::time::Duration::from_secs(5);
+let result = tokio::time::timeout(budget, client.download(station, file.ioa, file.name)).await;
 ```
 
-With the sans-I/O API, pass the download’s request ID and current time to `cancel_download(id, now)`, then drain the station outputs. A successful cancellation emits `FileError::Cancelled`. Calling it again returns `false`. A peer-initiated abort uses `FileError::Aborted`.
+Before the next download, the client waits for a test command to be confirmed, so late data of the cancelled file cannot mix in. An outstation that does not answer test commands needs a new connection. Without I/O, call `cancel(id, now)`.
 
 ## Read from a host directory
 

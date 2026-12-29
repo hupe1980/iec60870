@@ -62,7 +62,7 @@ impl<L: StationLink> ControlledStation<L> {
         let ok = length <= cfg.max_length.min(0xff_ffff)
             && length.div_ceil(size) <= 255
             && (120..=125).all(|n| self.config.profile.permits(TypeId(n)))
-            && usize::from(self.config.profile.max_asdu_len) >= self.config.profile.header_len() + self.config.profile.ioa.octets() + 7;
+            && usize::from(self.profile_of(i).max_asdu_len) >= self.config.profile.header_len() + self.config.profile.ioa.octets() + 7;
         let ready = FileReady { name: selected.0, length: if ok { length } else { 0 }, qualifier: if ok { 0 } else { 128 } };
         if ok && let Some(c) = self.connections.get_mut(i) {
             c.file = Some(file);
@@ -166,9 +166,8 @@ impl<L: StationLink> ControlledStation<L> {
         if t.phase != Phase::Sending {
             return false;
         }
-        let profile = self.config.profile;
-        let Some(c) = self.connections.get(i) else { return false };
-        let cap = usize::from(profile.max_asdu_len).min(c.link.max_asdu_len()).saturating_sub(profile.header_len() + profile.ioa.octets() + 4);
+        let profile = self.profile_of(i);
+        let cap = usize::from(profile.max_asdu_len).saturating_sub(profile.header_len() + profile.ioa.octets() + 4);
         let len = (t.section_end - t.offset) as usize;
         let reply = if len == 0 {
             t.phase = Phase::SectionAck;

@@ -1,5 +1,6 @@
 //! The blocking 104 client: [`Client`].
 
+pub(crate) mod call;
 #[cfg(feature = "tls")]
 mod tls;
 
@@ -11,11 +12,44 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cs104::{self, CloseReason, Cs104Link, Role};
-use crate::driver::BlockingDriver;
-use crate::station::{ClientConfig, Command, ControllingStation, Error, Event, LinkClosed, Parameter, Point, Progress, RequestId};
-use crate::time::{Clock, Cp56Time2a};
+use crate::driver::{BlockingDriver, Protocol};
+use crate::station::{ClientConfig, Command, ControllingStation, Error, Event, LinkClosed, Parameter, Point};
+use crate::time::{Clock, Cp56Time2a, Instant};
 use crate::transport::ClientStream;
-use crate::types::{Cause, CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
+use crate::types::{CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
+use call::{Call, Procedure, Reply, Request, Taken};
+
+/// The events that arrive while a procedure waits for its answer, up to a limit.
+#[derive(Debug)]
+pub(crate) struct Backlog {
+    events: VecDeque<Event>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl Backlog {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Backlog { events: VecDeque::new(), capacity, dropped: 0 }
+    }
+
+    pub(crate) fn push(&mut self, event: Event) {
+        if self.events.len() >= self.capacity {
+            self.dropped = self.dropped.saturating_add(1);
+            if self.events.pop_front().is_none() {
+                return;
+            }
+        }
+        self.events.push_back(event);
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
 
 /// A clock behind a box, so builders can hold any clock.
 pub(crate) struct BoxedClock(pub(crate) Box<dyn Clock + Send>);
@@ -63,7 +97,7 @@ pub(crate) fn disconnected() -> Error {
 #[derive(Debug)]
 pub struct Client {
     driver: BlockingDriver<ControllingStation<Cs104Link>, ClientStream>,
-    backlog: Option<VecDeque<Event>>,
+    backlog: Backlog,
 }
 
 /// Configures a controlling station once, then connects it: [`connect`](Self::connect)
@@ -85,6 +119,7 @@ pub struct ClientBuilder {
     pub(crate) link: cs104::Config,
     pub(crate) config: ClientConfig,
     pub(crate) clock: SharedClock,
+    pub(crate) backlog: usize,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<(alloc::string::String, crate::tls::TlsClientConfig)>,
 }
@@ -122,6 +157,17 @@ impl ClientBuilder {
         self
     }
 
+    /// How many events a [`Client`] or `AsyncClient` keeps for
+    /// [`next_event`](Client::next_event) while a procedure waits for its answer (default
+    /// 65 536, about 8 MB). Past it the oldest go, counted in
+    /// [`dropped_events`](Client::dropped_events); 0 keeps none. A `Session` has its own
+    /// `event_capacity` and drops nothing.
+    #[must_use]
+    pub fn backlog(mut self, events: usize) -> Self {
+        self.backlog = events;
+        self
+    }
+
     pub(crate) fn station(&self) -> Result<ControllingStation<Cs104Link>, Error> {
         let link = Cs104Link::new(Role::Controlling, self.link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(ControllingStation::new(link, self.config, self.clock.clone()))
@@ -135,9 +181,9 @@ impl ClientBuilder {
         #[cfg(feature = "tls")]
         if let Some((name, tls)) = &self.tls {
             let stream = ClientStream::Tls(Box::new(tls.connect(stream, name, self.link.t0)?));
-            return Ok(Client { driver: BlockingDriver::new(station, stream), backlog: Some(VecDeque::new()) });
+            return Ok(Client { driver: BlockingDriver::new(station, stream), backlog: Backlog::new(self.backlog) });
         }
-        Ok(Client { driver: BlockingDriver::new(station, ClientStream::Tcp(stream)), backlog: Some(VecDeque::new()) })
+        Ok(Client { driver: BlockingDriver::new(station, ClientStream::Tcp(stream)), backlog: Backlog::new(self.backlog) })
     }
 }
 
@@ -153,6 +199,7 @@ impl Client {
             link: cs104::Config::default(),
             config: ClientConfig::default(),
             clock: SharedClock(Arc::new(crate::time::SystemClock)),
+            backlog: 65_536,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -163,22 +210,30 @@ impl Client {
         self.driver.protocol()
     }
 
-    /// Controls whether a blocking procedure saves unrelated events for later
-    /// [polling](Self::poll_event). Enabled by default. Turning buffering off drops
-    /// queued events and skips future unrelated events while waiting for a reply.
-    /// Direct event polling and the procedure's own results are unaffected.
-    pub fn set_event_buffering(&mut self, enabled: bool) {
-        if enabled {
-            self.backlog.get_or_insert_with(VecDeque::new);
-        } else {
-            self.backlog = None;
-        }
+    /// Works on the station core directly, for what this type has no method for: an ASDU of
+    /// your own, several requests at once, every step of a command. Requests report as
+    /// [`Event::Request`] through [`next_event`](Self::next_event), which also sends them.
+    ///
+    /// ```no_run
+    /// use iec60870::prelude::*;
+    ///
+    /// # fn run(client: &mut iec60870::Client) -> Result<(), iec60870::Error> {
+    /// let breaker = client.with_station(|s, now| s.select_and_execute(CommonAddress(1), Ioa(5000), Command::single(true), now))?;
+    /// while let Some(event) = client.next_event()? {
+    ///     if let Event::Request { id, progress } = event && id == breaker {
+    ///         println!("{progress}"); // selected, confirmed, completed
+    ///         if matches!(progress, Progress::Completed | Progress::Failed(_)) { break }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn with_station<R>(&mut self, f: impl FnOnce(&mut ControllingStation<Cs104Link>, Instant) -> R) -> R {
+        self.driver.with(f)
     }
 
-    fn retain_event(&mut self, event: Event) {
-        if let Some(backlog) = &mut self.backlog {
-            backlog.push_back(event);
-        }
+    /// Events dropped because the [backlog](ClientBuilder::backlog) was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.backlog.dropped()
     }
 
     /// Starts data transfer (STARTDT) and waits for the confirmation.
@@ -188,7 +243,7 @@ impl Client {
             match self.raw()? {
                 Event::Started => return Ok(()),
                 Event::Disconnected(reason) => return Err(Error::Disconnected(reason)),
-                other => self.retain_event(other),
+                other => self.backlog.push(other),
             }
         }
     }
@@ -200,7 +255,7 @@ impl Client {
             match self.raw()? {
                 Event::Stopped => return Ok(()),
                 Event::Disconnected(reason) => return Err(Error::Disconnected(reason)),
-                other => self.retain_event(other),
+                other => self.backlog.push(other),
             }
         }
     }
@@ -208,132 +263,146 @@ impl Client {
     /// Station interrogation: the iterator yields every point the outstation reports for it,
     /// then [`Event::InterrogationComplete`], and ends.
     pub fn interrogate(&mut self, ca: CommonAddress) -> Result<Replies<'_>, Error> {
-        let id = self.driver.with(|s, now| s.interrogate(ca, Interrogation::STATION, now))?;
-        Ok(Replies::new(self, id, ca))
+        self.replies(Request::Interrogate(ca, Interrogation::STATION), ca)
     }
 
     /// Group interrogation (group 1–16).
     pub fn interrogate_group(&mut self, ca: CommonAddress, group: u8) -> Result<Replies<'_>, Error> {
-        let qoi = Interrogation::group(group).ok_or(Error::InvalidArgument("interrogation groups are 1 to 16"))?;
-        let id = self.driver.with(|s, now| s.interrogate(ca, qoi, now))?;
-        Ok(Replies::new(self, id, ca))
+        self.replies(Request::group(ca, group)?, ca)
     }
 
     /// Counter interrogation: the counters (for a read qualifier), then
     /// [`Event::CounterInterrogationComplete`].
     pub fn counter_interrogate(&mut self, ca: CommonAddress, qcc: CounterInterrogation) -> Result<Replies<'_>, Error> {
-        let id = self.driver.with(|s, now| s.counter_interrogate(ca, qcc, now))?;
-        Ok(Replies::new(self, id, ca))
+        self.replies(Request::Counter(ca, qcc), ca)
     }
 
     /// Download a record and verify its length and checksums.
     #[cfg(feature = "file-transfer")]
     pub fn download(&mut self, ca: CommonAddress, ioa: Ioa, name: impl Into<crate::station::FileName>) -> Result<alloc::vec::Vec<u8>, Error> {
-        let id = self.driver.with(|s, now| s.download(ca, ioa, name, now))?;
-        let mut result = None;
-        loop {
-            match self.raw()? {
-                Event::File { id: r, data, .. } if r == id => result = Some(data),
-                Event::Request { id: r, progress: Progress::Failed(e) } if r == id => return Err(e),
-                Event::Request { id: r, progress: Progress::Completed } if r == id => return result.ok_or(Error::InvalidArgument("missing file contents")),
-                other => self.retain_event(other),
-            }
-        }
+        self.call(Request::Download(ca, ioa, name.into()))?.file()
     }
 
     /// List the file records at one station.
     #[cfg(feature = "file-transfer")]
     pub fn files(&mut self, ca: CommonAddress) -> Result<alloc::vec::Vec<crate::station::FileInfo>, Error> {
-        let id = self.driver.with(|s, now| s.directory(ca, now))?;
-        let mut result = None;
-        loop {
-            match self.raw()? {
-                Event::Directory { id: r, files, .. } if r == id => result = Some(files),
-                Event::Request { id: r, progress: Progress::Failed(e) } if r == id => return Err(e),
-                Event::Request { id: r, progress: Progress::Completed } if r == id => return result.ok_or(Error::InvalidDirectory),
-                other => self.retain_event(other),
-            }
-        }
+        self.call(Request::Files(ca))?.files()
     }
 
     /// Reads one point.
     pub fn read(&mut self, ca: CommonAddress, ioa: Ioa) -> Result<Point, Error> {
-        let id = self.driver.with(|s, now| s.read(ca, ioa, now))?;
-        let mut point = None;
-        loop {
-            match self.raw()? {
-                Event::Point(p) if p.common_address == ca && p.ioa == ioa && p.cause.cause == Cause::REQUEST && point.is_none() => point = Some(p),
-                Event::Request { id: r, progress } if r == id => match progress {
-                    Progress::Completed => return point.ok_or(Error::Negative { cot: crate::types::Cot::REQUEST }),
-                    Progress::Failed(e) => return Err(e),
-                    Progress::Selected | Progress::Confirmed => {}
-                },
-                other => self.retain_event(other),
-            }
-        }
+        self.call(Request::Read(ca, ioa))?.point()
     }
 
     /// Clock synchronisation with the clock's time; waits for the confirmation.
     pub fn clock_sync(&mut self, ca: CommonAddress) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.clock_sync(ca, now))?;
-        self.wait(id)
+        self.done(Request::ClockSync(ca))
     }
 
-    /// A direct command; the steps end with [`Progress::Completed`] on the termination.
-    pub fn command(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<CommandSteps<'_>, Error> {
-        let command = command.into();
-        let id = self.driver.with(|s, now| s.command(ca, ioa, command, now))?;
-        Ok(CommandSteps { client: self, id, done: false })
+    /// Executes a command, direct or after its [`select`](Self::select), and waits for its
+    /// termination.
+    ///
+    /// [`Error::Timeout`] says how far it got: with
+    /// [`Awaiting::Transmission`](crate::station::Awaiting::Transmission) it never left, with
+    /// [`Awaiting::Termination`](crate::station::Awaiting::Termination) the outstation had
+    /// confirmed it.
+    pub fn command(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::Execute, ca, ioa, command.into()))
     }
 
-    /// Select-before-operate: `Selected`, `Confirmed`, `Completed`.
-    pub fn select_and_execute(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<CommandSteps<'_>, Error> {
-        let command = command.into();
-        let id = self.driver.with(|s, now| s.select_and_execute(ca, ioa, command, now))?;
-        Ok(CommandSteps { client: self, id, done: false })
+    /// Select-before-operate in one go: selects, executes once the select is confirmed, and
+    /// waits for the termination.
+    pub fn select_and_execute(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::SelectAndExecute, ca, ioa, command.into()))
+    }
+
+    /// Selects a command point and waits for the confirmation. [`command`](Self::command) with
+    /// the same value then executes it, [`cancel_select`](Self::cancel_select) gives it up.
+    ///
+    /// ```no_run
+    /// use iec60870::prelude::*;
+    ///
+    /// # fn run(client: &mut iec60870::Client, operator_agrees: bool) -> Result<(), iec60870::Error> {
+    /// let (ca, breaker, close) = (CommonAddress(1), Ioa(5000), Command::single(true));
+    /// client.select(ca, breaker, close)?;
+    /// if operator_agrees {
+    ///     client.command(ca, breaker, close)?;
+    /// } else {
+    ///     client.cancel_select(ca, breaker, close)?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::Select, ca, ioa, command.into()))
+    }
+
+    /// Gives up a [`select`](Self::select) of the same value and waits for the confirmation.
+    pub fn cancel_select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::CancelSelect, ca, ioa, command.into()))
     }
 
     /// The test command; waits for the confirmation.
     pub fn test_command(&mut self, ca: CommonAddress) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.test_command(ca, now))?;
-        self.wait(id)
+        self.done(Request::Test(ca))
     }
 
     /// Reset process; waits for the confirmation.
     pub fn reset_process(&mut self, ca: CommonAddress, qrp: ResetProcess) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.reset_process(ca, qrp, now))?;
-        self.wait(id)
+        self.done(Request::Reset(ca, qrp))
     }
 
     /// Parameter loading or activation; waits for the confirmation.
     pub fn parameter(&mut self, ca: CommonAddress, ioa: Ioa, parameter: impl Into<Parameter>) -> Result<(), Error> {
-        let parameter = parameter.into();
-        let id = self.driver.with(|s, now| s.parameter(ca, ioa, parameter, now))?;
-        self.wait(id)
+        self.done(Request::Parameter(ca, ioa, parameter.into()))
     }
 
     /// The next event (spontaneous points, …); `Ok(None)` once the connection is closed.
     pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
-        if let Some(e) = self.backlog.as_mut().and_then(VecDeque::pop_front) {
+        if let Some(e) = self.backlog.pop() {
             return Ok(Some(e));
         }
         Ok(self.driver.next_event()?)
     }
 
-    /// Like [`next_event`](Self::next_event), but gives up after `max_wait` with `Ok(None)`.
+    /// Like [`next_event`](Self::next_event), but gives up after `max_wait` with `Ok(None)`;
+    /// zero takes what is there. Once the connection is closed and every event read, it is an
+    /// error, so a polling loop ends.
     pub fn poll_event(&mut self, max_wait: Duration) -> Result<Option<Event>, Error> {
-        if let Some(e) = self.backlog.as_mut().and_then(VecDeque::pop_front) {
+        if let Some(e) = self.backlog.pop() {
             return Ok(Some(e));
         }
-        Ok(self.driver.poll_event(max_wait)?)
+        match self.driver.poll_event(max_wait)? {
+            None if self.driver.protocol().is_closed() => Err(disconnected()),
+            event => Ok(event),
+        }
     }
 
     fn raw(&mut self) -> Result<Event, Error> {
         self.driver.next_event()?.ok_or_else(disconnected)
     }
 
-    fn wait(&mut self, id: RequestId) -> Result<(), Error> {
-        CommandSteps { client: self, id, done: false }.wait()
+    fn issue(&mut self, request: Request) -> Result<Call, Error> {
+        self.driver.with(|station, now| request.issue(station, now))
+    }
+
+    fn replies(&mut self, request: Request, ca: CommonAddress) -> Result<Replies<'_>, Error> {
+        let call = self.issue(request)?;
+        Ok(Replies { client: self, collect: Collect::new(call, ca) })
+    }
+
+    fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        let mut call = self.issue(request)?;
+        loop {
+            match call.take(self.raw()?) {
+                Taken::Not(event) => self.backlog.push(event),
+                Taken::Part => {}
+                Taken::End(result) => return result,
+            }
+        }
+    }
+
+    fn done(&mut self, request: Request) -> Result<(), Error> {
+        self.call(request).map(drop)
     }
 }
 
@@ -352,120 +421,63 @@ impl Client {
 /// # let _ = points; Ok(()) }
 /// ```
 #[derive(Debug)]
+#[must_use = "the replies arrive as this is read"]
 pub struct Replies<'a> {
     client: &'a mut Client,
-    id: RequestId,
-    ca: CommonAddress,
-    complete: Option<Event>,
-    done: bool,
-}
-
-impl<'a> Replies<'a> {
-    fn new(client: &'a mut Client, id: RequestId, ca: CommonAddress) -> Self {
-        Replies { client, id, ca, complete: None, done: false }
-    }
-}
-
-pub(crate) fn is_reply(event: &Event, ca: CommonAddress, broadcast: u16) -> bool {
-    match event {
-        Event::Point(p) => {
-            let c = p.cause.cause.value();
-            (p.common_address == ca || ca.0 == broadcast) && (20..=41).contains(&c)
-        }
-        _ => false,
-    }
+    collect: Collect,
 }
 
 impl Iterator for Replies<'_> {
     type Item = Result<Event, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.done {
-            let event = match self.client.raw() {
-                Ok(e) => e,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            };
-            match event {
-                Event::Request { id, progress } if id == self.id => match progress {
-                    Progress::Completed => {
-                        self.done = true;
-                        return self.complete.take().map(Ok);
-                    }
-                    Progress::Failed(e) => {
-                        self.done = true;
-                        return Some(Err(e));
-                    }
-                    Progress::Selected | Progress::Confirmed => {}
-                },
-                e @ (Event::InterrogationComplete { .. } | Event::CounterInterrogationComplete { .. }) if self.complete.is_none() => self.complete = Some(e),
-                e if is_reply(&e, self.ca, self.client.station().config().profile.ca.max()) => return Some(Ok(e)),
-                other => self.client.retain_event(other),
+        while !self.collect.done {
+            let event = self.client.raw();
+            if let Some(item) = self.collect.take(event, &mut self.client.backlog, self.client.driver.protocol()) {
+                return Some(item);
             }
         }
         None
     }
 }
 
-/// The steps of a command: `Result<Progress, Error>` items — `Selected` (select-before-operate),
-/// `Confirmed`, `Completed` — ending after `Completed` or with the error that failed it.
-///
-/// ```
-/// # fn run(client: &mut iec60870::Client) -> Result<(), iec60870::Error> {
-/// use iec60870::prelude::*;
-///
-/// for step in client.select_and_execute(CommonAddress(1), Ioa(5000), Command::single(true))? {
-///     println!("{:?}", step?); // Selected, Confirmed, Completed
-/// }
-/// client.command(CommonAddress(1), Ioa(5001), Command::setpoint_float(42.0))?.wait()?;
-/// # Ok(()) }
-/// ```
+/// Collects the replies of an interrogation.
 #[derive(Debug)]
-pub struct CommandSteps<'a> {
-    client: &'a mut Client,
-    id: RequestId,
-    done: bool,
+pub(crate) struct Collect {
+    call: Call,
+    ca: CommonAddress,
+    complete: Option<Event>,
+    pub(crate) done: bool,
 }
 
-impl CommandSteps<'_> {
-    /// Drives the command to its end.
-    pub fn wait(self) -> Result<(), Error> {
-        for step in self {
-            step?;
-        }
-        Ok(())
+impl Collect {
+    pub(crate) fn new(call: Call, ca: CommonAddress) -> Self {
+        Collect { call, ca, complete: None, done: false }
     }
-}
 
-impl Iterator for CommandSteps<'_> {
-    type Item = Result<Progress, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while !self.done {
-            let event = match self.client.raw() {
-                Ok(e) => e,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
+    /// The item `event` makes, if any; with none and `done` set, there are no more.
+    pub(crate) fn take(&mut self, event: Result<Event, Error>, backlog: &mut Backlog, station: &ControllingStation<Cs104Link>) -> Option<Result<Event, Error>> {
+        match event.map(|e| self.call.take(e)) {
+            Err(e) | Ok(Taken::End(Err(e))) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+            Ok(Taken::End(Ok(_))) => {
+                self.done = true;
+                return self.complete.take().map(Ok);
+            }
+            Ok(Taken::Part) => {}
+            Ok(Taken::Not(event)) => {
+                let broadcast = self.ca.0 == station.config().profile.ca.max();
+                match event {
+                    Event::InterrogationComplete { .. } | Event::CounterInterrogationComplete { .. } if self.complete.is_none() => {
+                        self.complete = Some(event);
+                    }
+                    Event::Point(p) if (p.common_address == self.ca || broadcast) && (20..=41).contains(&p.cause.cause.value()) => {
+                        return Some(Ok(event));
+                    }
+                    other => backlog.push(other),
                 }
-            };
-            match event {
-                Event::Request { id, progress } if id == self.id => {
-                    return Some(match progress {
-                        Progress::Failed(e) => {
-                            self.done = true;
-                            Err(e)
-                        }
-                        Progress::Completed => {
-                            self.done = true;
-                            Ok(Progress::Completed)
-                        }
-                        p => Ok(p),
-                    });
-                }
-                other => self.client.retain_event(other),
             }
         }
         None

@@ -12,7 +12,7 @@
  * M_IT_NA_1 IOA 300 = 1234. Commands at any IOA 5000-5999 are confirmed and (execute)
  * terminated; any other IOA is answered with COT 47. After the first interrogation, one
  * spontaneous M_SP_TB_1 IOA 100 = OFF is sent.
- * Prints READY, then COMMAND <type> <ioa> <select> | CLOCK | GI | CI | READ <ioa> per request.
+ * Prints READY, then COMMAND <type> <ioa> <select> | DESELECT <ioa> | CLOCK | GI | CI | READ <ioa> per request.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -130,7 +130,12 @@ asdu_handler(void* p, IMasterConnection con, CS101_ASDU asdu)
         InformationObject_destroy(io);
     }
     printf("COMMAND %d %d %d\n", type, ioa, select ? 1 : 0);
-    if (CS101_ASDU_getCOT(asdu) != CS101_COT_ACTIVATION) {
+    if (CS101_ASDU_getCOT(asdu) == CS101_COT_DEACTIVATION && ioa == 5001) {
+        /* The library leaves commands to the application: this point can be deselected. */
+        printf("DESELECT %d\n", ioa);
+        CS101_ASDU_setCOT(asdu, CS101_COT_DEACTIVATION_CON);
+        IMasterConnection_sendASDU(con, asdu);
+    } else if (CS101_ASDU_getCOT(asdu) != CS101_COT_ACTIVATION) {
         CS101_ASDU_setCOT(asdu, CS101_COT_UNKNOWN_COT);
         CS101_ASDU_setNegative(asdu, true);
         IMasterConnection_sendASDU(con, asdu);

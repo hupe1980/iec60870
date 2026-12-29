@@ -6,7 +6,7 @@ use super::link::LinkClosed;
 use crate::asdu::EncodeError;
 use crate::types::Cot;
 
-/// What a request was waiting for when its timeout expired.
+/// What a request was waiting for when it timed out or was given up.
 ///
 /// ```
 /// use iec60870::station::{Awaiting, Error};
@@ -61,8 +61,11 @@ pub enum Error {
     },
     /// No answer within the configured timeout.
     Timeout(Awaiting),
+    /// The request was given up while it awaited this. [`Awaiting::Transmission`] means it never
+    /// left; a command that had left may have been executed.
+    Cancelled(Awaiting),
     /// The same request (type, common address, IOA) is still outstanding, or was a command that
-    /// timed out and may still be answered.
+    /// timed out or was given up and may still be answered.
     Busy,
     /// Data transfer is not started.
     NotStarted,
@@ -88,6 +91,7 @@ impl fmt::Display for Error {
         match self {
             Error::Negative { cot } => write!(f, "negative confirmation: {cot}"),
             Error::Timeout(a) => write!(f, "timed out awaiting {a}"),
+            Error::Cancelled(a) => write!(f, "cancelled awaiting {a}"),
             Error::Busy => f.write_str("the same request is still outstanding"),
             Error::NotStarted => f.write_str("data transfer is not started"),
             Error::Disconnected(reason) => write!(f, "disconnected: {reason}"),

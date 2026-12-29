@@ -38,7 +38,33 @@ CA 1 station interrogation complete
 
 Use the typed event fields for filtering, storage and serialization.
 
-Enable `cs101` for the FT 1.2 link, `serial` for a serial port, and `tokio` for async stations. To serve points, [build an outstation](@/docs/outstation.md).
+Enable `tokio` for async stations. To serve points, [build an outstation](@/docs/outstation.md); for a serial line, see [IEC 101](@/docs/serial.md).
+
+## Send a command
+
+```rust
+use iec60870::{Client, prelude::*};
+
+let (ca, breaker, close) = (CommonAddress(1), Ioa(5000), Command::single(true));
+let mut client = Client::connect("10.0.0.5:2404")?;
+client.start()?;
+client.select_and_execute(ca, breaker, close)?; // or in steps:
+
+client.select(ca, breaker, close)?;
+client.command(ca, breaker, close)?;            // or client.cancel_select(ca, breaker, close)?
+```
+
+Each call returns when the outstation has terminated the command, and fails otherwise. The error says what is known about the process:
+
+| Error | The command |
+|---|---|
+| `Timeout(Transmission)`, `Cancelled(Transmission)` | never left the station and never will |
+| `Negative { cot }` | was refused with this cause of transmission |
+| any other `Timeout`, `Cancelled` or `Disconnected` | may have been executed: read the point back |
+
+A command is never repeated by the library, and the same command is `Busy` until a late answer to it can no longer be mistaken for the new one. `Client`, `AsyncClient` and `Session` share these methods. Dropping an async call gives the command up: what has not left is not sent, and a select the outstation holds is deactivated.
+
+To watch the steps of a command or send an ASDU of your own, use `client.with_station(|station, now| …)` and read `Event::Request` from `next_event`.
 
 ## Stay connected with Tokio
 
@@ -57,17 +83,19 @@ while let Some(event) = events.next().await {
 }
 ```
 
-`SessionEvents` also implements `futures_core::Stream`. Clones of `session` send every client procedure from any task, and each resolves with its outcome. A request whose future is dropped before it was sent is never sent. A request fails at once while the session is disconnected, and fails with the disconnect if the connection drops mid-request. Requests are never sent again on a later connection. The event queue is bounded (`event_capacity`, default 1024): a consumer that stops reading pauses reading from the outstation instead of growing memory. `cargo run --features tokio --example session` runs a complete monitor.
+`SessionEvents` also implements `futures_core::Stream`. Clones of `session` send every client procedure from any task, and each resolves with its outcome. A request fails at once while the session is disconnected, and fails with the disconnect if the connection drops mid-request. Requests are never sent again on a later connection. `cargo run --features tokio --example session` runs a complete monitor.
+
+The event queue is bounded (`event_capacity`, default 1024). A consumer that stops reading pauses the outstation instead of growing memory; one that stalls past the outstation’s t1 loses the connection. A plain `Client` keeps up to 65,536 events that arrive during its calls (`Client::builder().backlog(n)`) and counts what it drops.
 
 `.backoff(Backoff::new(initial, max))` changes the delays; `.with_jitter(0.0)` makes them exact, `1.0` gives full jitter. `Disconnected { retry_in }` reports the wait actually used.
 
-A monitoring master that must never send calls `.listen()` instead of `.spawn()`: it gets only the events, and dropping them ends the session.
+A monitoring master that must never send a command calls `.listen()` instead of `.spawn()`: it gets only the events, and dropping them ends the session.
 
 For a non-default link, station configuration, clock or TLS, start from `Client::builder()`. The same builder ends in `connect` (blocking), `connect_async` (one Tokio connection) or `session(addr)`.
 
 ## Time tags and time zones
 
-`Database::insert` sends spontaneous events with a CP56Time2a time tag, so a short float goes out as `M_ME_TF_1`. Use `.time_format(TimeFormat::None)` to send `M_ME_NC_1` instead. CP56Time2a carries no offset. If the stations agree on local time, `TimeZone::CentralEurope` reads the summer-time (SU) flag to choose between UTC+1 and UTC+2, and sets the flag by the EU rule:
+`handle.update` sends spontaneous events with a CP56Time2a time tag, so a short float goes out as `M_ME_TF_1`. Insert the point with `.time_format(TimeFormat::None)` to send `M_ME_NC_1` instead. CP56Time2a carries no offset. If the stations agree on local time, `TimeZone::CentralEurope` reads the summer-time (SU) flag to choose between UTC+1 and UTC+2, and sets the flag by the EU rule:
 
 ```rust
 let zone: TimeZone = "cet-cest".parse()?; // or utc, +05:30; serde with feature `serde`

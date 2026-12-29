@@ -55,7 +55,7 @@
 <section class="wrap handbook">
   <div class="section-title"><h2>Developer guides</h2><a href="{{ get_url(path='@/docs/_index.md') | safe }}">All documentation →</a></div>
   <div class="guides">
-    {% for path in ["docs/getting-started.md", "docs/outstation.md", "docs/cli.md", "docs/tls.md", "docs/file-stores.md", "docs/conformance.md"] %}
+    {% for path in ["docs/getting-started.md", "docs/outstation.md", "docs/serial.md", "docs/cli.md", "docs/tls.md", "docs/file-stores.md", "docs/conformance.md"] %}
       {% set guide = get_page(path=path) %}{% include "guide.html" %}
     {% endfor %}
   </div>

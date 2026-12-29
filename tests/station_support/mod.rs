@@ -239,6 +239,10 @@ pub struct MasterRig {
 
 impl MasterRig {
     pub fn new(config: ClientConfig) -> MasterRig {
+        MasterRig::with_clock(config, clock)
+    }
+
+    pub fn with_clock(config: ClientConfig, clock: impl Clock + Send + 'static) -> MasterRig {
         let mut rig = MasterRig {
             master: ControllingStation::new(Cs104Link::controlling(), config, clock),
             outstation: Cs104Link::controlled(),

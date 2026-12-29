@@ -45,7 +45,7 @@ fn demo(server: &ServerHandle, ca: CommonAddress) -> Result<(), Box<dyn std::err
     for event in client.interrogate(ca)? {
         println!("master: {}", event?);
     }
-    client.select_and_execute(ca, Ioa(5000), Command::single(true))?.wait()?;
+    client.select_and_execute(ca, Ioa(5000), Command::single(true))?;
     while let Some(event) = client.poll_event(Duration::from_millis(200))? {
         println!("master: {event}");
     }

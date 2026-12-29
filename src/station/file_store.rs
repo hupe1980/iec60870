@@ -300,8 +300,6 @@ pub enum FileError {
     },
     /// Peer deactivated the transfer.
     Aborted,
-    /// The local application cancelled the download.
-    Cancelled,
     /// Unexpected sequence or invalid length.
     Protocol(&'static str),
 }
@@ -312,7 +310,6 @@ impl fmt::Display for FileError {
             Self::TooLarge { length } => write!(f, "file length {length} exceeds the receive limit"),
             Self::Checksum { section: Some(n) } => write!(f, "checksum mismatch in section {n}"),
             Self::Checksum { section: None } => f.write_str("file checksum mismatch"),
-            Self::Cancelled => f.write_str("file download cancelled"),
             Self::Aborted => f.write_str("peer aborted file transfer"),
             Self::Protocol(reason) => f.write_str(reason),
         }

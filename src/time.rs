@@ -519,7 +519,9 @@ pub struct ZonedClock<C> {
 impl<C: Clock> Clock for ZonedClock<C> {
     fn now(&self) -> Cp56Time2a {
         let utc = self.utc.now();
-        utc.to_unix_millis_in(TimeZone::Utc).and_then(|millis| Cp56Time2a::from_unix_millis_in(millis, self.zone)).unwrap_or_else(|| utc.with_invalid(true))
+        utc.to_unix_millis_in(TimeZone::Utc)
+            .and_then(|millis| Cp56Time2a::from_unix_millis_in(millis, self.zone))
+            .map_or_else(|| utc.with_invalid(true), |t| t.with_substituted(utc.is_substituted()))
     }
 }
 

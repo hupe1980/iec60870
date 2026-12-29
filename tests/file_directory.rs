@@ -135,22 +135,19 @@ fn server_refuses_oversized_catalogs_and_unrepresentable_records() {
 
 #[cfg(feature = "std")]
 #[test]
-fn one_shot_file_queries_can_discard_unrelated_events() {
-    let server = iec60870::Server::builder().files(records()).bind("127.0.0.1:0", database()).unwrap();
-    let addr = server.local_addr().unwrap();
-    let handle = server.spawn(RefuseCommands).unwrap();
-    for buffer in [true, false] {
-        let mut client = iec60870::Client::connect(addr).unwrap();
-        if !buffer {
-            client.set_event_buffering(false);
-        }
+fn a_backlog_of_zero_keeps_no_unrelated_events() {
+    for (backlog, dropped) in [(10, 0), (0, 1)] {
+        let server = iec60870::Server::builder().files(records()).bind("127.0.0.1:0", database()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = server.spawn(RefuseCommands).unwrap();
+        let mut client = iec60870::Client::builder().backlog(backlog).connect(addr).unwrap();
         client.start().unwrap();
         assert_eq!(client.files(CA).unwrap().len(), 40);
         let mut saw_initialization = false;
         while let Some(event) = client.poll_event(std::time::Duration::from_millis(25)).unwrap() {
             saw_initialization |= matches!(event, Event::EndOfInitialization { .. });
         }
-        assert_eq!(saw_initialization, buffer);
+        assert_eq!((saw_initialization, client.dropped_events()), (backlog > 0, dropped));
+        handle.shutdown();
     }
-    handle.shutdown();
 }

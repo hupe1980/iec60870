@@ -77,3 +77,10 @@ path = "fuzz_targets/file_transfer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "controlling_station"
+path = "fuzz_targets/controlling_station.rs"
+test = false
+doc = false
+bench = false

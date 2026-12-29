@@ -91,7 +91,7 @@ pub mod types;
 
 pub use asdu::{Asdu, AsduHeader, DecodeError, EncodeError, InformationObject, Objects, Profile, Raw};
 #[cfg(all(feature = "std", feature = "cs104"))]
-pub use client::{Client, ClientBuilder, CommandSteps, Replies};
+pub use client::{Client, ClientBuilder, Replies};
 #[cfg(feature = "cs101")]
 pub use cs101::Cs101Link;
 #[cfg(feature = "cs104")]
@@ -102,7 +102,5 @@ pub use server::{Server, ServerBuilder, ServerHandle};
 pub use station::{Command, CommandRequest, Database, Decision, Error};
 pub use time::{Clock, Cp16Time2a, Cp24Time2a, Cp56Time2a, DateTime, Instant, TimeZone};
 #[cfg(all(feature = "tokio", feature = "cs104"))]
-pub use tokio_station::{
-    AsyncClient, AsyncCommandSteps, AsyncReplies, AsyncServer, AsyncServerHandle, Backoff, Session, SessionBuilder, SessionEvent, SessionEvents,
-};
+pub use tokio_station::{AsyncClient, AsyncReplies, AsyncServer, AsyncServerHandle, Backoff, Session, SessionBuilder, SessionEvent, SessionEvents};
 pub use types::{Cause, CommonAddress, Cot, Ioa, Quality, TypeId};

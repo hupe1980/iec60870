@@ -11,6 +11,29 @@ use std::path::Path;
 
 #[path = "support/harness/station.rs"]
 mod harness;
+#[path = "support/harness/master.rs"]
+mod master;
+
+/// The controlling station's harness on scripts drawn at random, answers included.
+#[test]
+fn random_scripts_leave_the_controlling_station_certain_of_every_command() {
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 8) % n
+    };
+    for _ in 0..5000 {
+        let mut script = Vec::new();
+        for _ in 0..60 {
+            // Raw octets rarely: they end the connection.
+            let op = if below(200) == 0 { 7 } else { [0, 1, 2, 3, 5, 6, 8, 9][below(8) as usize] };
+            script.extend([op + 10 * below(4) as u8, 1, below(256) as u8]);
+        }
+        master::master(&script);
+    }
+}
 
 #[test]
 fn every_committed_controlled_station_input_replays_cleanly() {

@@ -71,6 +71,11 @@ impl Cause {
         self.0
     }
 
+    /// Whether the station did not know the type, cause, common address or IOA (44–47).
+    pub const fn is_unknown(self) -> bool {
+        matches!(self.0, 44..=47)
+    }
+
     /// Cause 21–36, "interrogated by group `group`", for `group` 1–16.
     pub const fn interrogated_by_group(group: u8) -> Option<Self> {
         if group >= 1 && group <= 16 { Some(Self(20 + group)) } else { None }

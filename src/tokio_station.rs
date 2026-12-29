@@ -7,7 +7,6 @@ mod tls;
 pub use session::{Backoff, Session, SessionBuilder, SessionEvent, SessionEvents};
 
 use std::boxed::Box;
-use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,18 +19,21 @@ use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
-use crate::client::{ClientBuilder, disconnected, is_reply};
+use crate::client::call::{Call, Procedure, Reply, Request, Taken};
+use crate::client::{Backlog, ClientBuilder, Collect, disconnected};
 use crate::cs104::{self, Cs104Link};
 use crate::driver::TokioDriver;
-use crate::server::{ACCEPT_PAUSE, Admission, Certificate, ConnWriter, ServerBuilder, Shared};
-use crate::station::{
-    Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, Parameter, Point, Progress, RequestId, ServerEvent, UpdateError, Value,
-};
-use crate::time::Cp56Time2a;
+use crate::server::{ACCEPT_PAUSE, Admission, Certificate, ConnWriter, LAST_WRITES, ServerBuilder, Shared};
+use crate::station::{Command, CommandHandler, ConnectionId, ControllingStation, Error, Event, Parameter, Point, ServerEvent, UpdateError, Value};
+use crate::time::{Cp56Time2a, Instant};
 use crate::transport::BoxedAsyncStream;
-use crate::types::{Cause, CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
+use crate::types::{CommonAddress, CounterInterrogation, Interrogation, Ioa, ResetProcess};
 
 /// [`Client`](crate::Client) over Tokio: the same procedures as `async fn`s.
+///
+/// Dropping the future of a procedure (a `tokio::time::timeout` that expires, say) gives the
+/// request up: what has not left the station is not sent, a select or file transfer the
+/// outstation holds is deactivated. An execute that has left cannot be recalled.
 ///
 /// ```no_run
 /// use iec60870::prelude::*;
@@ -48,19 +50,22 @@ use crate::types::{Cause, CommonAddress, CounterInterrogation, Interrogation, Io
 #[derive(Debug)]
 pub struct AsyncClient {
     driver: TokioDriver<ControllingStation<Cs104Link>, BoxedAsyncStream>,
-    backlog: VecDeque<Event>,
+    backlog: Backlog,
 }
 
-#[cfg(feature = "file-transfer")]
-struct ActiveDownload<'a> {
+/// A call whose future may be dropped: what has not left then never will, and what the
+/// outstation holds for it is given back.
+struct Active<'a> {
     client: &'a mut AsyncClient,
-    id: RequestId,
+    call: Call,
 }
 
-#[cfg(feature = "file-transfer")]
-impl Drop for ActiveDownload<'_> {
+impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.client.driver.with(|station, now| station.cancel_download(self.id, now));
+        let id = self.call.id;
+        if self.client.driver.protocol().is_pending(id) {
+            self.client.driver.with(|station, now| station.cancel(id, now));
+        }
     }
 }
 
@@ -79,7 +84,7 @@ impl ClientBuilder {
     pub async fn connect_async(self, addr: impl ToSocketAddrs) -> Result<AsyncClient, Error> {
         let station = self.station()?;
         let (stream, _) = self.open(addr).await?;
-        Ok(AsyncClient { driver: TokioDriver::new(station, stream), backlog: VecDeque::new() })
+        Ok(AsyncClient { driver: TokioDriver::new(station, stream), backlog: Backlog::new(self.backlog) })
     }
 
     /// TCP (and TLS) within t0 each; the transport of a fresh connection.
@@ -106,6 +111,18 @@ impl AsyncClient {
         self.driver.protocol()
     }
 
+    /// Works on the station core directly, for what this type has no method for: an ASDU of
+    /// your own, several requests at once, every step of a command. Requests report as
+    /// [`Event::Request`] through [`next_event`](Self::next_event), which also sends them.
+    pub fn with_station<R>(&mut self, f: impl FnOnce(&mut ControllingStation<Cs104Link>, Instant) -> R) -> R {
+        self.driver.with(f)
+    }
+
+    /// Events dropped because the [backlog](crate::ClientBuilder::backlog) was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.backlog.dropped()
+    }
+
     /// Starts data transfer and waits for the confirmation.
     pub async fn start(&mut self) -> Result<(), Error> {
         self.driver.with(ControllingStation::start)?;
@@ -113,7 +130,7 @@ impl AsyncClient {
             match self.raw().await? {
                 Event::Started => return Ok(()),
                 Event::Disconnected(reason) => return Err(Error::Disconnected(reason)),
-                other => self.backlog.push_back(other),
+                other => self.backlog.push(other),
             }
         }
     }
@@ -125,134 +142,130 @@ impl AsyncClient {
             match self.raw().await? {
                 Event::Stopped => return Ok(()),
                 Event::Disconnected(reason) => return Err(Error::Disconnected(reason)),
-                other => self.backlog.push_back(other),
+                other => self.backlog.push(other),
             }
         }
     }
 
     /// Station interrogation: sends it; the replies are awaited one by one.
     pub fn interrogate(&mut self, ca: CommonAddress) -> Result<AsyncReplies<'_>, Error> {
-        let id = self.driver.with(|s, now| s.interrogate(ca, Interrogation::STATION, now))?;
-        Ok(AsyncReplies { client: self, id, ca, complete: None, done: false })
+        self.replies(Request::Interrogate(ca, Interrogation::STATION), ca)
     }
 
     /// Group interrogation (group 1–16).
     pub fn interrogate_group(&mut self, ca: CommonAddress, group: u8) -> Result<AsyncReplies<'_>, Error> {
-        let qoi = Interrogation::group(group).ok_or(Error::InvalidArgument("interrogation groups are 1 to 16"))?;
-        let id = self.driver.with(|s, now| s.interrogate(ca, qoi, now))?;
-        Ok(AsyncReplies { client: self, id, ca, complete: None, done: false })
+        self.replies(Request::group(ca, group)?, ca)
     }
 
     /// Counter interrogation.
     pub fn counter_interrogate(&mut self, ca: CommonAddress, qcc: CounterInterrogation) -> Result<AsyncReplies<'_>, Error> {
-        let id = self.driver.with(|s, now| s.counter_interrogate(ca, qcc, now))?;
-        Ok(AsyncReplies { client: self, id, ca, complete: None, done: false })
+        self.replies(Request::Counter(ca, qcc), ca)
     }
 
     /// Download a record and verify its length and checksums.
     #[cfg(feature = "file-transfer")]
     pub async fn download(&mut self, ca: CommonAddress, ioa: Ioa, name: impl Into<crate::station::FileName>) -> Result<Vec<u8>, Error> {
-        let id = self.driver.with(|s, now| s.download(ca, ioa, name, now))?;
-        let active = ActiveDownload { client: self, id };
-        let mut result = None;
-        loop {
-            match active.client.raw().await? {
-                Event::File { id: r, data, .. } if r == id => result = Some(data),
-                Event::Request { id: r, progress: Progress::Failed(e) } if r == id => return Err(e),
-                Event::Request { id: r, progress: Progress::Completed } if r == id => return result.ok_or(Error::InvalidArgument("missing file contents")),
-                other => active.client.backlog.push_back(other),
-            }
-        }
+        self.call(Request::Download(ca, ioa, name.into())).await?.file()
     }
 
     /// List the file records at one station.
     #[cfg(feature = "file-transfer")]
     pub async fn files(&mut self, ca: CommonAddress) -> Result<Vec<crate::station::FileInfo>, Error> {
-        let id = self.driver.with(|s, now| s.directory(ca, now))?;
-        let mut result = None;
-        loop {
-            match self.raw().await? {
-                Event::Directory { id: r, files, .. } if r == id => result = Some(files),
-                Event::Request { id: r, progress: Progress::Failed(e) } if r == id => return Err(e),
-                Event::Request { id: r, progress: Progress::Completed } if r == id => return result.ok_or(Error::InvalidDirectory),
-                other => self.backlog.push_back(other),
-            }
-        }
+        self.call(Request::Files(ca)).await?.files()
     }
 
     /// Reads one point.
     pub async fn read(&mut self, ca: CommonAddress, ioa: Ioa) -> Result<Point, Error> {
-        let id = self.driver.with(|s, now| s.read(ca, ioa, now))?;
-        let mut point = None;
-        loop {
-            match self.raw().await? {
-                Event::Point(p) if p.common_address == ca && p.ioa == ioa && p.cause.cause == Cause::REQUEST && point.is_none() => point = Some(p),
-                Event::Request { id: r, progress } if r == id => match progress {
-                    Progress::Completed => return point.ok_or(Error::Negative { cot: crate::types::Cot::REQUEST }),
-                    Progress::Failed(e) => return Err(e),
-                    Progress::Selected | Progress::Confirmed => {}
-                },
-                other => self.backlog.push_back(other),
-            }
-        }
+        self.call(Request::Read(ca, ioa)).await?.point()
     }
 
     /// Clock synchronisation with the clock's time.
     pub async fn clock_sync(&mut self, ca: CommonAddress) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.clock_sync(ca, now))?;
-        AsyncCommandSteps { client: self, id, done: false }.wait().await
+        self.done(Request::ClockSync(ca)).await
     }
 
-    /// A direct command.
-    pub fn command(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<AsyncCommandSteps<'_>, Error> {
-        let command = command.into();
-        let id = self.driver.with(|s, now| s.command(ca, ioa, command, now))?;
-        Ok(AsyncCommandSteps { client: self, id, done: false })
+    /// Executes a command, direct or after its [`select`](Self::select), and waits for its
+    /// termination. [`Error::Timeout`] says how far it got.
+    pub async fn command(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::Execute, ca, ioa, command.into())).await
     }
 
-    /// Select-before-operate.
-    pub fn select_and_execute(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<AsyncCommandSteps<'_>, Error> {
-        let command = command.into();
-        let id = self.driver.with(|s, now| s.select_and_execute(ca, ioa, command, now))?;
-        Ok(AsyncCommandSteps { client: self, id, done: false })
+    /// Select-before-operate in one go: selects, executes once the select is confirmed, and
+    /// waits for the termination.
+    pub async fn select_and_execute(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::SelectAndExecute, ca, ioa, command.into())).await
+    }
+
+    /// Selects a command point and waits for the confirmation. [`command`](Self::command) with
+    /// the same value then executes it, [`cancel_select`](Self::cancel_select) gives it up.
+    pub async fn select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::Select, ca, ioa, command.into())).await
+    }
+
+    /// Gives up a [`select`](Self::select) of the same value and waits for the confirmation.
+    pub async fn cancel_select(&mut self, ca: CommonAddress, ioa: Ioa, command: impl Into<Command>) -> Result<(), Error> {
+        self.done(Request::Command(Procedure::CancelSelect, ca, ioa, command.into())).await
     }
 
     /// The test command.
     pub async fn test_command(&mut self, ca: CommonAddress) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.test_command(ca, now))?;
-        AsyncCommandSteps { client: self, id, done: false }.wait().await
+        self.done(Request::Test(ca)).await
     }
 
     /// Reset process.
     pub async fn reset_process(&mut self, ca: CommonAddress, qrp: ResetProcess) -> Result<(), Error> {
-        let id = self.driver.with(|s, now| s.reset_process(ca, qrp, now))?;
-        AsyncCommandSteps { client: self, id, done: false }.wait().await
+        self.done(Request::Reset(ca, qrp)).await
     }
 
     /// Parameter loading or activation.
     pub async fn parameter(&mut self, ca: CommonAddress, ioa: Ioa, parameter: impl Into<Parameter>) -> Result<(), Error> {
-        let parameter = parameter.into();
-        let id = self.driver.with(|s, now| s.parameter(ca, ioa, parameter, now))?;
-        AsyncCommandSteps { client: self, id, done: false }.wait().await
+        self.done(Request::Parameter(ca, ioa, parameter.into())).await
     }
 
     /// The next event; `Ok(None)` once the connection is closed. Cancel-safe.
     pub async fn next_event(&mut self) -> Result<Option<Event>, Error> {
-        if let Some(e) = self.backlog.pop_front() {
+        if let Some(e) = self.backlog.pop() {
             return Ok(Some(e));
         }
         Ok(self.driver.next_event().await?)
     }
 
-    /// Like [`next_event`](Self::next_event), but `Ok(None)` after `max_wait` as well.
+    /// Like [`next_event`](Self::next_event), but `Ok(None)` after `max_wait`;
+    /// zero takes what is there. Once the connection is closed and every event read, it is an
+    /// error, so a polling loop ends.
     pub async fn poll_event(&mut self, max_wait: Duration) -> Result<Option<Event>, Error> {
-        if let Some(e) = self.backlog.pop_front() {
+        if let Some(e) = self.backlog.pop() {
             return Ok(Some(e));
         }
         match tokio::time::timeout(max_wait, self.driver.next_event()).await {
-            Ok(r) => Ok(r?),
+            Ok(event) => event?.ok_or_else(disconnected).map(Some),
             Err(_) => Ok(None),
         }
+    }
+
+    fn issue(&mut self, request: Request) -> Result<Call, Error> {
+        self.driver.with(|station, now| request.issue(station, now))
+    }
+
+    fn replies(&mut self, request: Request, ca: CommonAddress) -> Result<AsyncReplies<'_>, Error> {
+        let call = self.issue(request)?;
+        Ok(AsyncReplies { client: self, collect: Collect::new(call, ca) })
+    }
+
+    async fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        let call = self.issue(request)?;
+        let Active { client, call } = &mut Active { client: self, call };
+        loop {
+            match call.take(client.raw().await?) {
+                Taken::Not(event) => client.backlog.push(event),
+                Taken::Part => {}
+                Taken::End(result) => return result,
+            }
+        }
+    }
+
+    async fn done(&mut self, request: Request) -> Result<(), Error> {
+        self.call(request).await.map(drop)
     }
 
     async fn raw(&mut self) -> Result<Event, Error> {
@@ -271,98 +284,22 @@ impl AsyncClient {
 /// # Ok(()) }
 /// ```
 #[derive(Debug)]
+#[must_use = "the replies arrive as this is read"]
 pub struct AsyncReplies<'a> {
     client: &'a mut AsyncClient,
-    id: RequestId,
-    ca: CommonAddress,
-    complete: Option<Event>,
-    done: bool,
+    collect: Collect,
 }
 
 impl AsyncReplies<'_> {
     /// The next reply, `None` after the last.
     pub async fn next(&mut self) -> Option<Result<Event, Error>> {
-        while !self.done {
-            let event = match self.client.raw().await {
-                Ok(e) => e,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            };
-            match event {
-                Event::Request { id, progress } if id == self.id => match progress {
-                    Progress::Completed => {
-                        self.done = true;
-                        return self.complete.take().map(Ok);
-                    }
-                    Progress::Failed(e) => {
-                        self.done = true;
-                        return Some(Err(e));
-                    }
-                    Progress::Selected | Progress::Confirmed => {}
-                },
-                e @ (Event::InterrogationComplete { .. } | Event::CounterInterrogationComplete { .. }) if self.complete.is_none() => self.complete = Some(e),
-                e if is_reply(&e, self.ca, self.client.station().config().profile.ca.max()) => return Some(Ok(e)),
-                other => self.client.backlog.push_back(other),
+        while !self.collect.done {
+            let event = self.client.raw().await;
+            if let Some(item) = self.collect.take(event, &mut self.client.backlog, self.client.driver.protocol()) {
+                return Some(item);
             }
         }
         None
-    }
-}
-
-/// The steps of a command over Tokio; see [`CommandSteps`](crate::CommandSteps).
-///
-/// ```
-/// # async fn run(client: &mut iec60870::AsyncClient) -> Result<(), iec60870::Error> {
-/// use iec60870::prelude::*;
-/// client.select_and_execute(CommonAddress(1), Ioa(5000), Command::single(true))?.wait().await?;
-/// # Ok(()) }
-/// ```
-#[derive(Debug)]
-pub struct AsyncCommandSteps<'a> {
-    client: &'a mut AsyncClient,
-    id: RequestId,
-    done: bool,
-}
-
-impl AsyncCommandSteps<'_> {
-    /// The next step, `None` after `Completed` or an error.
-    pub async fn next(&mut self) -> Option<Result<Progress, Error>> {
-        while !self.done {
-            let event = match self.client.raw().await {
-                Ok(e) => e,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            };
-            match event {
-                Event::Request { id, progress } if id == self.id => {
-                    return Some(match progress {
-                        Progress::Failed(e) => {
-                            self.done = true;
-                            Err(e)
-                        }
-                        Progress::Completed => {
-                            self.done = true;
-                            Ok(Progress::Completed)
-                        }
-                        p => Ok(p),
-                    });
-                }
-                other => self.client.backlog.push_back(other),
-            }
-        }
-        None
-    }
-
-    /// Drives the command to its end.
-    pub async fn wait(mut self) -> Result<(), Error> {
-        while let Some(step) = self.next().await {
-            step?;
-        }
-        Ok(())
     }
 }
 
@@ -405,8 +342,6 @@ pub struct AsyncServer {
     shared: Arc<Shared>,
     notify: Arc<Notify>,
     stop: Arc<Notify>,
-    #[cfg(feature = "tls")]
-    tls: Option<crate::tls::TlsServerConfig>,
 }
 
 impl core::fmt::Debug for AsyncServer {
@@ -420,19 +355,10 @@ impl ServerBuilder {
     pub async fn bind_async(self, addr: impl ToSocketAddrs, database: impl crate::station::PointSource + 'static) -> io::Result<AsyncServer> {
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
-        #[cfg(feature = "tls")]
-        let tls = self.tls.clone();
         let notify = Arc::new(Notify::new());
         let wake = Arc::clone(&notify);
         let shared = self.into_shared(database, local, Box::new(move || wake.notify_waiters()))?;
-        Ok(AsyncServer {
-            listener,
-            shared,
-            notify,
-            stop: Arc::new(Notify::new()),
-            #[cfg(feature = "tls")]
-            tls,
-        })
+        Ok(AsyncServer { listener, shared, notify, stop: Arc::new(Notify::new()) })
     }
 }
 
@@ -467,7 +393,7 @@ impl AsyncServer {
                         let Some(admission) = self.shared.admit(peer) else { continue };
                         let shared = Arc::clone(&self.shared);
                         #[cfg(feature = "tls")]
-                        if let Some(tls) = self.tls.clone() {
+                        if let Some(tls) = self.shared.tls() {
                             tasks.spawn(async move {
                                 let _ = stream.set_nodelay(true);
                                 // A refused handshake was reported to the callback and closed; nothing is attached.
@@ -494,9 +420,6 @@ impl AsyncServer {
         Ok(())
     }
 }
-
-/// How long [`AsyncServer::run`] waits for its connections' last frames.
-const LAST_WRITES: Duration = Duration::from_secs(1);
 
 struct StopOnDrop(Arc<Shared>);
 
@@ -668,6 +591,13 @@ impl AsyncServerHandle {
     #[cfg(feature = "tls")]
     pub fn peer_certificate(&self, id: ConnectionId) -> Option<rustls::pki_types::CertificateDer<'static>> {
         self.shared.peer_certificate(id)
+    }
+
+    /// Replaces the TLS configuration for connections accepted from now on; see
+    /// [`ServerHandle::set_tls`](crate::ServerHandle::set_tls).
+    #[cfg(feature = "tls")]
+    pub fn set_tls(&self, tls: crate::tls::TlsServerConfig) {
+        self.shared.set_tls(tls);
     }
 
     /// The address the server listens on.

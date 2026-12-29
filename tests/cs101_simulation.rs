@@ -409,9 +409,14 @@ fn every_asdu_is_delivered_at_most_once_and_ends_named() {
     let mut totals = [(0, 0, 0, [0u32; 6]); 2];
     let seeds = seeds();
     let many = seeds.len() >= 20;
-    for seed in seeds {
-        for (k, run) in [unbalanced as fn(u64) -> _, balanced].into_iter().enumerate() {
-            let (n, d, u, f) = run(seed);
+    // The seeds are independent; four threads share them.
+    let runs: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            seeds.chunks(seeds.len().div_ceil(4)).map(|part| scope.spawn(|| part.iter().map(|&s| [unbalanced(s), balanced(s)]).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    for run in runs {
+        for (k, (n, d, u, f)) in run.into_iter().enumerate() {
             totals[k].0 += n;
             totals[k].1 += d;
             totals[k].2 += u;

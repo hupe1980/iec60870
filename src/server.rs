@@ -25,9 +25,13 @@ use crate::types::{CommonAddress, Ioa};
 
 const EVENT_QUEUE: usize = 1024;
 
-/// The octets one connection may leave unwritten. The window bounds the numbered frames; a peer
-/// that never reads could still ask for test confirmations without end.
+/// The octets one connection may leave unwritten, or two full windows if that is more. The
+/// window bounds the numbered frames; a peer that never reads could still ask for test
+/// confirmations without end.
 const WRITE_QUEUE: usize = 64 * 1024;
+
+/// How long a stopped server waits for its connections' last frames.
+pub(crate) const LAST_WRITES: Duration = Duration::from_secs(1);
 
 /// The pause after a failed accept, which usually means no file descriptor is left.
 pub(crate) const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
@@ -53,11 +57,12 @@ pub(crate) struct Connection {
     certificate: Certificate,
     writer: Box<dyn ConnWriter>,
     queued: Arc<AtomicUsize>,
+    limit: usize,
 }
 
 impl Connection {
     fn send(&self, bytes: Vec<u8>) {
-        if self.queued.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() > WRITE_QUEUE {
+        if self.queued.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() > self.limit {
             self.writer.abort(); // the reader ends and reports the disconnect
         } else {
             self.writer.send(bytes);
@@ -100,9 +105,10 @@ impl State {
                 Output::Deadline(at) => self.deadline = Some(at),
                 Output::Event(event) => {
                     let id = match &event {
-                        ServerEvent::CommandDecision { request, .. } | ServerEvent::CommandAbandoned { request } | ServerEvent::StaleCommand { request } => {
-                            Some(&request.connection)
-                        }
+                        ServerEvent::CommandDecision { request, .. }
+                        | ServerEvent::FeedbackFailed { request, .. }
+                        | ServerEvent::CommandAbandoned { request }
+                        | ServerEvent::StaleCommand { request } => Some(&request.connection),
                         ServerEvent::Started(id)
                         | ServerEvent::Stopped(id)
                         | ServerEvent::Disconnected { connection: id, .. }
@@ -139,6 +145,8 @@ pub(crate) struct Shared {
     groups: Vec<(GroupId, Vec<IpAddr>)>,
     limits: Limits,
     open: Mutex<BTreeMap<IpAddr, usize>>,
+    #[cfg(feature = "tls")]
+    tls: Mutex<Option<crate::tls::TlsServerConfig>>,
     refused: AtomicU64,
     pub(crate) timer: Condvar,
     pub(crate) events: Condvar,
@@ -259,7 +267,9 @@ impl Shared {
                 return None;
             }
             let id = state.station.attach(link, group);
-            lock(&self.connections).insert(id, Connection { peer, certificate, writer: Box::new(writer), queued: Arc::clone(&queued) });
+            let limit = WRITE_QUEUE.max(2 * usize::from(self.link.k) * cs104::MAX_APDU_LEN);
+            let connection = Connection { peer, certificate, writer: Box::new(writer), queued: Arc::clone(&queued), limit };
+            lock(&self.connections).insert(id, connection);
             state.station.handle_timeout(now);
             Some(id)
         })?;
@@ -268,8 +278,8 @@ impl Shared {
 
     /// Runs `f` on the state, applies the updates its handler made, then dispatches the outputs.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut State, Instant) -> R) -> R {
-        let now = self.now();
         let mut state = self.lock();
+        let now = self.now(); // waiting for the lock takes time too
         *lock(&self.holder) = Some((thread::current().id(), state.station.time()));
         let holding = Holding(&self.holder);
         let r = f(&mut state, now);
@@ -383,6 +393,27 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Waits, for a while, until every connection's thread has written its last frames.
+    fn wait_for_last_writes(&self) {
+        let until = StdInstant::now() + LAST_WRITES;
+        while !lock(&self.open).is_empty() && StdInstant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The TLS configuration of the next connection.
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls(&self) -> Option<crate::tls::TlsServerConfig> {
+        lock(&self.tls).clone()
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_tls(&self, tls: crate::tls::TlsServerConfig) {
+        *lock(&self.tls) = Some(tls);
+    }
+}
+
 fn close_all(station: &mut ControlledStation<Cs104Link>) {
     let open: Vec<_> = station.connections().collect();
     for id in open {
@@ -420,8 +451,6 @@ fn close_all(station: &mut ControlledStation<Cs104Link>) {
 pub struct Server {
     listener: TcpListener,
     shared: Arc<Shared>,
-    #[cfg(feature = "tls")]
-    tls: Option<crate::tls::TlsServerConfig>,
 }
 
 impl core::fmt::Debug for Server {
@@ -517,14 +546,7 @@ impl ServerBuilder {
     pub fn bind(self, addr: impl ToSocketAddrs, database: impl crate::station::PointSource + 'static) -> io::Result<Server> {
         let listener = TcpListener::bind(addr)?;
         let local = listener.local_addr()?;
-        #[cfg(feature = "tls")]
-        let tls = self.tls.clone();
-        Ok(Server {
-            listener,
-            shared: self.into_shared(database, local, Box::new(|| {}))?,
-            #[cfg(feature = "tls")]
-            tls,
-        })
+        Ok(Server { listener, shared: self.into_shared(database, local, Box::new(|| {}))? })
     }
 
     /// What the blocking and the async server share.
@@ -552,6 +574,8 @@ impl ServerBuilder {
             groups,
             limits: self.limits,
             open: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "tls")]
+            tls: Mutex::new(self.tls),
             refused: AtomicU64::new(0),
             timer: Condvar::new(),
             events: Condvar::new(),
@@ -614,6 +638,7 @@ impl Server {
         }
         self.shared.stop();
         let _ = timer.join();
+        self.shared.wait_for_last_writes();
         Ok(())
     }
 
@@ -630,7 +655,7 @@ impl Server {
         let Some(admission) = self.shared.admit(peer) else { return Ok(()) };
         let shared = Arc::clone(&self.shared);
         #[cfg(feature = "tls")]
-        let tls = self.tls.clone();
+        let tls = self.shared.tls();
         thread::Builder::new().name("iec60870-conn".into()).spawn(move || {
             stream.set_nodelay(true)?;
             #[cfg(feature = "tls")]
@@ -879,6 +904,14 @@ impl ServerHandle {
     #[cfg(feature = "tls")]
     pub fn peer_certificate(&self, id: ConnectionId) -> Option<rustls::pki_types::CertificateDer<'static>> {
         self.shared.peer_certificate(id)
+    }
+
+    /// Replaces the TLS configuration, say after its certificate, trust anchors or revocation
+    /// lists were renewed. It applies to connections accepted from now on; open ones keep the
+    /// one they were accepted with.
+    #[cfg(feature = "tls")]
+    pub fn set_tls(&self, tls: crate::tls::TlsServerConfig) {
+        self.shared.set_tls(tls);
     }
 
     /// The address the server listens on.

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iec60870::prelude::*;
-use iec60870::station::{ServerConfig, ServerEvent};
+use iec60870::station::{Awaiting, RequestId, ServerConfig, ServerEvent};
 use iec60870::{AsyncClient, AsyncServer, Client, Error, Server};
 
 const CA: CommonAddress = CommonAddress(1);
@@ -37,6 +37,22 @@ fn handler(log: &Log, server: Option<iec60870::ServerHandle>) -> impl CommandHan
     }
 }
 
+/// The steps of a request, to its end.
+fn steps(client: &mut Client, request: RequestId) -> Vec<String> {
+    let mut steps = Vec::new();
+    while let Ok(Some(event)) = client.next_event() {
+        if let Event::Request { id, progress } = event
+            && id == request
+        {
+            steps.push(format!("{progress}"));
+            if matches!(progress, Progress::Completed | Progress::Failed(_)) {
+                break;
+            }
+        }
+    }
+    steps
+}
+
 fn exercise_blocking_client(addr: std::net::SocketAddr) {
     let mut client = Client::connect(addr).unwrap();
     client.start().unwrap();
@@ -48,14 +64,20 @@ fn exercise_blocking_client(addr: std::net::SocketAddr) {
     let group: Vec<_> = client.interrogate_group(CA, 1).unwrap().map(Result::unwrap).collect();
     assert_eq!(group.len(), 2);
 
-    let steps: Vec<_> = client.select_and_execute(CA, Ioa(5000), Command::single(true)).unwrap().map(|s| format!("{:?}", s.unwrap())).collect();
-    assert_eq!(steps, ["Selected", "Confirmed", "Completed"]);
-    client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap().wait().unwrap();
-    match client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait() {
+    let id = client.with_station(|s, now| s.select_and_execute(CA, Ioa(5000), Command::single(true), now)).unwrap();
+    assert_eq!(steps(&mut client, id), ["selected", "confirmed", "completed"]);
+    client.select_and_execute(CA, Ioa(5000), Command::single(true)).unwrap();
+    client.select(CA, Ioa(5000), Command::single(false)).unwrap();
+    client.cancel_select(CA, Ioa(5000), Command::single(false)).unwrap();
+    assert!(matches!(client.command(CA, Ioa(5000), Command::single(false)), Err(Error::Negative { .. })), "the select was given up");
+    client.select(CA, Ioa(5000), Command::single(true)).unwrap();
+    client.command(CA, Ioa(5000), Command::single(true)).unwrap();
+    client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap();
+    match client.command(CA, Ioa(5000), Command::single(false)) {
         Err(Error::Negative { cot }) => assert!(cot.negative && cot.cause == Cause::ACTIVATION_CON),
         other => panic!("{other:?}"),
     }
-    match client.command(CA, Ioa(4242), Command::single(false)).unwrap().wait() {
+    match client.command(CA, Ioa(4242), Command::single(false)) {
         Err(Error::Negative { cot }) => assert_eq!(cot.cause, Cause::UNKNOWN_IOA),
         other => panic!("{other:?}"),
     }
@@ -94,8 +116,31 @@ fn blocking_client_against_blocking_server() {
     let h = server.handle();
     let handle = server.spawn(handler(&log, Some(h))).unwrap();
     exercise_blocking_client(addr);
-    assert_eq!(log.lock().unwrap().len(), 2, "{:?}", log.lock().unwrap());
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 4, "{log:?}");
     assert_eq!(handle.value(CA, Ioa(100)), Some(Value::from(true)));
+    handle.shutdown();
+}
+
+#[test]
+fn a_full_backlog_drops_the_oldest_events_and_counts_them() {
+    let server = Server::bind("127.0.0.1:0", database()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let handle = server.spawn(RefuseCommands).unwrap();
+    for i in 0..10i16 {
+        handle.update(CA, Ioa(200), f32::from(i)).unwrap();
+    }
+    let mut client = Client::builder().backlog(3).connect(addr).unwrap();
+    client.start().unwrap();
+    // The end of initialisation and the ten events arrive before the answer.
+    assert_eq!(client.interrogate(CA).unwrap().count(), 3);
+    let mut values = Vec::new();
+    while let Some(event) = client.poll_event(Duration::ZERO).unwrap() {
+        let Event::Point(point) = event else { panic!("{event:?}") };
+        values.push(point.value);
+    }
+    assert_eq!(values, [7.0f32, 8.0, 9.0].map(Value::from));
+    assert_eq!(client.dropped_events(), 8);
     handle.shutdown();
 }
 
@@ -140,7 +185,7 @@ fn blocking_client_against_async_server() {
         Decision::Accept
     }));
     exercise_blocking_client(addr);
-    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(log.lock().unwrap().len(), 4);
     handle.shutdown();
 }
 
@@ -181,15 +226,10 @@ async fn exercise_async_client(addr: std::net::SocketAddr) {
         }
     }
     assert_eq!(n, 2);
-    let mut steps = client.select_and_execute(CA, Ioa(5000), Command::single(true)).unwrap();
-    let mut seen = Vec::new();
-    while let Some(s) = steps.next().await {
-        seen.push(format!("{:?}", s.unwrap()));
-    }
-    assert_eq!(seen, ["Selected", "Confirmed", "Completed"]);
+    client.select_and_execute(CA, Ioa(5000), Command::single(true)).await.unwrap();
     client.clock_sync(CA).await.unwrap();
     assert_eq!(client.read(CA, Ioa(200)).await.unwrap().value, Value::from(21.5f32));
-    assert!(matches!(client.command(CA, Ioa(5000), Command::single(false)).unwrap().wait().await, Err(Error::Negative { .. })));
+    assert!(matches!(client.command(CA, Ioa(5000), Command::single(false)).await, Err(Error::Negative { .. })));
     client.stop().await.unwrap();
 }
 
@@ -278,32 +318,36 @@ async fn a_pending_command_terminates_later_through_the_async_server_handle() {
     client.start().await.unwrap();
 
     // ACTCON at once, ACTTERM only when the application terminates the operation.
-    let mut steps = client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap();
-    assert_eq!(format!("{:?}", steps.next().await.unwrap().unwrap()), "Confirmed");
-    let op = operations.recv().await.unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(200), steps.next()).await;
-    assert!(early.is_err(), "no termination before terminate: {early:?}");
-    handle.terminate(op, true).unwrap();
-    assert_eq!(format!("{:?}", steps.next().await.unwrap().unwrap()), "Completed");
+    let op = {
+        let command = client.command(CA, Ioa(5001), Command::setpoint_scaled(7));
+        tokio::pin!(command);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut command).await;
+        assert!(early.is_err(), "no termination before terminate: {early:?}");
+        let op = operations.try_recv().unwrap();
+        handle.terminate(op, true).unwrap();
+        command.await.unwrap();
+        op
+    };
     assert_eq!(handle.terminate(op, true), Err(TerminateError::NotPending(op)), "exactly once");
 
     // A negative termination fails the command at the master.
-    let command = client.command(CA, Ioa(5001), Command::setpoint_scaled(8)).unwrap();
+    let command = client.command(CA, Ioa(5001), Command::setpoint_scaled(8));
     let h = handle.clone();
     let terminate = tokio::spawn(async move {
         let op = operations.recv().await.unwrap();
         h.terminate(op, false).unwrap();
         operations
     });
-    match command.wait().await {
+    match command.await {
         Err(Error::Negative { cot }) => assert_eq!((cot.cause, cot.negative), (Cause::ACTIVATION_TERMINATION, true)),
         other => panic!("{other:?}"),
     }
     let mut operations = terminate.await.unwrap();
 
     // The master goes away while the command is pending: abandoned, and never terminated.
-    let confirmed = client.command(CA, Ioa(5001), Command::setpoint_scaled(9)).unwrap().next().await;
-    assert_eq!(format!("{:?}", confirmed.unwrap().unwrap()), "Confirmed");
+    let given_up = tokio::time::timeout(Duration::from_millis(200), client.command(CA, Ioa(5001), Command::setpoint_scaled(9))).await;
+    assert!(given_up.is_err());
+    while !matches!(client.next_event().await.unwrap().unwrap(), Event::Request { progress: Progress::Failed(Error::Cancelled(Awaiting::Termination)), .. }) {}
     let op = operations.recv().await.unwrap();
     drop(client);
     let mut abandoned = false;
@@ -336,8 +380,7 @@ fn a_pending_command_terminates_later_through_the_blocking_server_handle() {
     let mut client = Client::connect(addr).unwrap();
     client.start().unwrap();
     let started = std::time::Instant::now();
-    let steps: Vec<_> = client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap().map(|s| format!("{:?}", s.unwrap())).collect();
-    assert_eq!(steps, ["Confirmed", "Completed"]);
+    client.command(CA, Ioa(5001), Command::setpoint_scaled(7)).unwrap();
     assert!(started.elapsed() >= Duration::from_millis(200), "the termination waited for the application");
     terminator.join().unwrap();
     handle.shutdown();

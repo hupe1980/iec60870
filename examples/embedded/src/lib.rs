@@ -4,20 +4,18 @@
 
 use iec60870::cs104::Cs104Link;
 use iec60870::prelude::*;
-use iec60870::station::{ConnectionId, ControlledStation, GroupId, ServerConfig};
+use iec60870::station::{ControlledStation, ServerConfig};
 
 /// Station address used by the board and by the offline read example.
 pub const STATION: CommonAddress = CommonAddress(1);
 /// Short floating-point measurement in degrees Celsius.
 pub const TEMPERATURE: Ioa = Ioa(200);
 
-/// Set up the point table and attach one controlled link for an accepted connection.
-pub fn temperature_station(celsius: f32, clock: impl Clock + Send + 'static) -> (ControlledStation<Cs104Link>, ConnectionId) {
+/// The station, built once at startup: it keeps its events and its clock across connections.
+pub fn temperature_station(celsius: f32, clock: impl Clock + Send + 'static) -> ControlledStation<Cs104Link> {
     let mut points = Database::new();
     points.insert(STATION, TEMPERATURE, celsius);
-    let mut station = ControlledStation::new(points, ServerConfig::default(), clock);
-    let connection = station.attach(Cs104Link::controlled(), GroupId(0));
-    (station, connection)
+    ControlledStation::new(points, ServerConfig::default(), clock)
 }
 
 /// Encode a read request for the same point into caller-owned storage.
@@ -29,12 +27,13 @@ pub fn encode_temperature_read(out: &mut [u8]) -> Result<usize, EncodeError> {
 mod tests {
     use super::*;
     use iec60870::cs104::{Apci, Apdu, SeqNo, UFunction};
-    use iec60870::station::{Output, RefuseCommands};
+    use iec60870::station::{GroupId, Output, RefuseCommands};
 
     #[test]
     fn reads_the_configured_temperature() {
         let now = Instant::ZERO;
-        let (mut station, connection) = temperature_station(21.5, || Cp56Time2a::from_unix_millis(1_795_000_000_000).unwrap());
+        let mut station = temperature_station(21.5, || Cp56Time2a::from_unix_millis(1_795_000_000_000).unwrap());
+        let connection = station.attach(Cs104Link::controlled(), GroupId(0));
         let start = Apdu::u(UFunction::StartDtAct).to_vec().unwrap();
         station.handle_input(connection, &start, now, &mut RefuseCommands);
         while station.poll_output().is_some() {}

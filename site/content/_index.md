@@ -7,6 +7,14 @@ q = "What is iec60870?"
 a = "A Rust library and command-line tool for the telecontrol protocols IEC 60870-5-104 (TCP/IP) and IEC 60870-5-101 (serial). It implements the controlling station (SCADA master, client) and the controlled station (outstation, RTU, server)."
 
 [[extra.faq]]
+q = "What is the difference between IEC 101 and IEC 104?"
+a = "Both carry the same station messages: interrogations, events and commands. IEC 60870-5-101 sends them over a serial line in FT 1.2 frames, IEC 60870-5-104 over TCP, by default on port 2404, or 19998 with TLS."
+
+[[extra.faq]]
+q = "Is a command that timed out still executed?"
+a = "Not if the error is Timeout(Transmission): that command never left and is not sent later. After any other timeout the outstation may have executed it, so read the point back. Commands are never repeated automatically."
+
+[[extra.faq]]
 q = "Does it support TLS?"
 a = "Yes. IEC 104 runs over mutual TLS 1.3 or 1.2 as IEC 62351-3 describes, with certificate revocation lists. aws-lc-rs adds FIPS mode and post-quantum key exchange. IEC 62351-5 application authentication is not implemented."
 

@@ -125,6 +125,7 @@ impl<P: Protocol, T: Transport> BlockingDriver<P, T> {
     }
 
     fn drive(&mut self, until: Option<Instant>) -> io::Result<Option<P::Event>> {
+        let mut looked = false; // even without time to wait, what has arrived is read once
         loop {
             if let Err(e) = self.flush() {
                 let now = self.now();
@@ -147,6 +148,7 @@ impl<P: Protocol, T: Transport> BlockingDriver<P, T> {
             let now = self.now();
             if let Some(until) = until
                 && now >= until
+                && looked
             {
                 return Ok(None);
             }
@@ -155,6 +157,7 @@ impl<P: Protocol, T: Transport> BlockingDriver<P, T> {
                 self.protocol.handle_timeout(now);
                 continue;
             }
+            looked = true;
             let wake = [self.deadline, until].into_iter().flatten().min();
             let timeout = wake.map(|w| w.saturating_duration_since(now).max(Duration::from_millis(1)));
             let read = self.transport.set_read_timeout(timeout).and_then(|()| self.transport.read(&mut self.buf));

@@ -340,9 +340,10 @@ async fn the_task_that_reads_the_events_may_await_a_request() {
     // Beyond the overdraft the request gives up instead of locking up; no event is lost.
     let (small, mut events) = Session::builder(addr).event_capacity(1).spawn();
     until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
-    assert!(matches!(small.interrogate(CA).await, Err(Error::Timeout(_))));
+    assert!(matches!(small.interrogate(CA).await, Err(Error::Cancelled(_))));
     assert!(matches!(small.read(CA, Ioa(1)).await, Err(Error::Busy)));
-    assert_eq!(points(&until(&mut events, complete).await), 2000);
+    let terminated = |e: &SessionEvent| matches!(e, SessionEvent::Station(Event::Asdu(a)) if a.cot.cause == Cause::ACTIVATION_TERMINATION);
+    assert_eq!(points(&until(&mut events, terminated).await), 2000);
     handle.shutdown();
 }
 
@@ -365,8 +366,30 @@ async fn a_request_whose_caller_gave_up_is_not_sent() {
 }
 
 #[tokio::test]
+async fn a_select_whose_caller_gave_up_is_deactivated_not_executed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (session, mut events) = Session::builder(listener.local_addr().unwrap()).spawn();
+    let (mut s, _) = listener.accept().await.unwrap();
+    assert_eq!(frame(&mut s).await.unwrap(), STARTDT_ACT);
+    s.write_all(&STARTDT_CON).await.unwrap();
+    until(&mut events, |e| matches!(e, SessionEvent::Connected { .. })).await;
+    let gone = timeout(Duration::from_millis(100), session.select_and_execute(CA, Ioa(5000), Command::single(true))).await;
+    assert!(gone.is_err());
+    let sent = |f: Vec<u8>| Asdu::decode(&f[6..], &Profile::IEC104).unwrap();
+    let select = sent(frame(&mut s).await.unwrap());
+    let deactivation = sent(frame(&mut s).await.unwrap());
+    assert_eq!((select.cot.cause, deactivation.cot.cause), (Cause::ACTIVATION, Cause::DEACTIVATION));
+    assert_eq!(select.objects, deactivation.objects);
+    // The confirmation of the select comes late: no execute follows it.
+    let body = Asdu { cot: Cot::ACTIVATION_CON, ..select }.to_vec(&Profile::IEC104).unwrap();
+    let mut late = vec![0x68, u8::try_from(body.len()).unwrap() + 4, 0, 0, 4, 0];
+    late.extend(body);
+    s.write_all(&late).await.unwrap();
+    assert!(timeout(Duration::from_millis(200), frame(&mut s)).await.is_err());
+}
+
+#[tokio::test]
 async fn an_outstation_that_reinitialises_is_interrogated_again() {
-    use tokio::io::AsyncWriteExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_session, mut events) = Session::builder(listener.local_addr().unwrap()).interrogate(CA).spawn();
     let (mut s, _) = listener.accept().await.unwrap();
