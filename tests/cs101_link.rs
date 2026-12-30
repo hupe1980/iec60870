@@ -977,3 +977,76 @@ fn an_answer_after_giving_up_does_not_confirm_the_next_request() {
     let (_, events) = drain(&mut m);
     assert_eq!(events, [], "a late answer was credited to B's user data");
 }
+
+#[test]
+fn withdraw_from_takes_back_only_the_named_secondarys_asdu() {
+    let (one, two) = (LinkAddress(1), LinkAddress(2));
+    // The same command to two outstations with the same common address.
+    let x: &[u8] = &[0x2D, 0x01, 0x06, 0x01, 0x01, 0x00, 0x01];
+    let mut m = Cs101Link::primary(&[one, two], Config::default()).unwrap();
+    m.submit_to(one, x, Class::One, ms(0)).unwrap();
+    m.submit_to(two, x, Class::One, ms(0)).unwrap();
+
+    assert!(!m.withdraw_from(LinkAddress(9), x), "an unknown station");
+    assert!(!m.withdraw_from(two, ASDU), "not queued");
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (1, 1));
+
+    assert!(m.withdraw_from(two, x));
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (1, 0), "station 1 keeps its copy");
+    assert!(!m.withdraw_from(two, x));
+    assert!(m.withdraw_from(one, x));
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (0, 0));
+}
+
+#[test]
+fn withdraw_still_takes_back_the_first_match_of_any_secondary() {
+    let (one, two) = (LinkAddress(1), LinkAddress(2));
+    let x: &[u8] = &[0x2D, 0x01, 0x06, 0x01, 0x01, 0x00, 0x01];
+    let mut m = Cs101Link::primary(&[one, two], Config::default()).unwrap();
+    m.submit_to(one, x, Class::One, ms(0)).unwrap();
+    m.submit_to(two, x, Class::One, ms(0)).unwrap();
+    assert!(m.withdraw(x));
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (0, 1));
+    assert!(m.withdraw(x));
+    assert!(!m.withdraw(x));
+}
+
+#[test]
+fn withdraw_from_leaves_an_asdu_whose_transmission_has_begun() {
+    let (one, two) = (LinkAddress(1), LinkAddress(2));
+    let x: &[u8] = &[0x2D, 0x01, 0x06, 0x01, 0x01, 0x00, 0x01];
+    let mut m = up_primary(&[one, two], Config::default());
+    // The links are up, so `one`'s first copy goes on the line at once and waits for its answer.
+    m.submit_to(one, x, Class::One, ms(0)).unwrap();
+    m.submit_to(one, x, Class::One, ms(0)).unwrap();
+    m.submit_to(two, x, Class::One, ms(0)).unwrap();
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (2, 1));
+
+    assert!(m.withdraw_from(one, x), "the second copy, still queued");
+    assert_eq!(m.queued(one, Class::One), 1, "the copy on the line stays");
+    assert!(!m.withdraw_from(one, x));
+    assert_eq!((m.queued(one, Class::One), m.queued(two, Class::One)), (1, 1));
+    assert!(m.withdraw_from(two, x));
+    assert_eq!(m.queued(two, Class::One), 0);
+}
+
+#[test]
+fn withdraw_from_on_a_secondary_uses_its_own_address() {
+    let mut s = Cs101Link::secondary(A, Config::default()).unwrap();
+    s.submit(ASDU, Class::Two, ms(0)).unwrap();
+    assert!(!s.withdraw_from(B, ASDU));
+    assert_eq!(s.queued(A, Class::Two), 1);
+    assert!(s.withdraw_from(A, ASDU));
+    assert_eq!(s.queued(A, Class::Two), 0);
+    assert_eq!(s.withdraw_from(A, ASDU), s.withdraw(ASDU));
+}
+
+#[test]
+fn withdraw_from_on_a_balanced_link_uses_the_peers_address() {
+    let mut b = Cs101Link::balanced(Role::Controlling, A, B, Config::default()).unwrap();
+    b.submit(ASDU, Class::One, ms(0)).unwrap();
+    assert!(!b.withdraw_from(A, ASDU));
+    assert_eq!(b.queued(B, Class::One), 1);
+    assert!(b.withdraw_from(B, ASDU));
+    assert_eq!(b.queued(B, Class::One), 0);
+}

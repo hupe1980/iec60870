@@ -468,20 +468,46 @@ impl Cs101Link {
 
     /// Takes a queued ASDU back; false if it is not queued or its transmission has begun.
     /// It ends without an event.
+    ///
+    /// A primary searches its secondaries in the order they were given to
+    /// `primary`(`Self::primary`) and takes back the first queued ASDU with these octets,
+    /// whichever secondary it was queued for. On a multi-drop line, where two secondaries may
+    /// have identical ASDUs queued, `withdraw_from`(`Self::withdraw_from`) names the secondary.
     pub fn withdraw(&mut self, asdu: &[u8]) -> bool {
-        let sending = self.outstanding.as_ref().map(|out| (out.peer, out.kind));
-        for (index, peer) in self.peers.iter_mut().enumerate() {
-            for class in [Class::One, Class::Two] {
-                let begun = usize::from(sending == Some((index, Kind::UserData(class))));
-                if let Some(queue) = peer.queues.get_mut(class.index())
-                    && let Some(at) = queue.iter().skip(begun).position(|queued| queued == asdu)
-                {
-                    queue.remove(begun + at);
-                    self.deadline_dirty = true;
-                    return true;
-                }
+        for index in 0..self.peers.len() {
+            if self.withdraw_from_peer(index, asdu) {
+                return true;
             }
         }
+        self.withdraw_from_secondary(asdu)
+    }
+
+    pub fn withdraw_from(&mut self, station: LinkAddress, asdu: &[u8]) -> bool {
+        if self.mode == Mode::Secondary {
+            return station == self.own && self.withdraw_from_secondary(asdu);
+        }
+        self.peers.iter().position(|p| p.address == station).is_some_and(|index| self.withdraw_from_peer(index, asdu))
+    }
+
+    /// Takes back a queued ASDU of peer `index` whose transmission has not begun.
+    fn withdraw_from_peer(&mut self, index: usize, asdu: &[u8]) -> bool {
+        let sending = self.outstanding.as_ref().map(|out| (out.peer, out.kind));
+        let Some(peer) = self.peers.get_mut(index) else { return false };
+        for class in [Class::One, Class::Two] {
+            let begun = usize::from(sending == Some((index, Kind::UserData(class))));
+            if let Some(queue) = peer.queues.get_mut(class.index())
+                && let Some(at) = queue.iter().skip(begun).position(|queued| queued == asdu)
+            {
+                queue.remove(begun + at);
+                self.deadline_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes back an ASDU a secondary has queued for its primary's polls.
+    fn withdraw_from_secondary(&mut self, asdu: &[u8]) -> bool {
         // What a secondary was polled for has left its queues.
         let queues = self.secondary.iter_mut().flat_map(|s| s.queues.iter_mut());
         for queue in queues {

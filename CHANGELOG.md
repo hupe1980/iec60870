@@ -5,6 +5,12 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
+## Unreleased
+
+### Added
+
+- `Cs101Link::withdraw_from` takes back a queued ASDU of one station. `withdraw` searches every secondary of a primary, so on a multi-drop line it can take back an identical ASDU queued for another secondary.
+
 ## 0.8.0 — 2026-12-29
 
 A failed command stays failed, an operator can select and then decide, and an outstation's last value is its latest.
