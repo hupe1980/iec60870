@@ -9,7 +9,7 @@ break the API. A change to what goes on the wire is marked ⚠.
 
 ### Added
 
-- `Cs101Link::withdraw_from` takes back a queued ASDU of one station. `withdraw` searches every secondary of a primary, so on a multi-drop line it can take back an identical ASDU queued for another secondary.
+- `Cs101Link::withdraw_from` takes back a queued ASDU of one station. On a multi-drop line `withdraw` can take back an identical ASDU queued for another secondary ([#2](https://github.com/hupe1980/iec60870/pull/2)).
 
 ## 0.8.0 — 2026-12-29
 

@@ -470,9 +470,9 @@ impl Cs101Link {
     /// It ends without an event.
     ///
     /// A primary searches its secondaries in the order they were given to
-    /// `primary`(`Self::primary`) and takes back the first queued ASDU with these octets,
+    /// [`primary`](Self::primary) and takes back the first queued ASDU with these octets,
     /// whichever secondary it was queued for. On a multi-drop line, where two secondaries may
-    /// have identical ASDUs queued, `withdraw_from`(`Self::withdraw_from`) names the secondary.
+    /// have identical ASDUs queued, [`withdraw_from`](Self::withdraw_from) names the secondary.
     pub fn withdraw(&mut self, asdu: &[u8]) -> bool {
         for index in 0..self.peers.len() {
             if self.withdraw_from_peer(index, asdu) {
@@ -482,6 +482,8 @@ impl Cs101Link {
         self.withdraw_from_secondary(asdu)
     }
 
+    /// Takes back an ASDU queued for `station`, like [`withdraw`](Self::withdraw); false if that
+    /// station has none queued, or is unknown.
     pub fn withdraw_from(&mut self, station: LinkAddress, asdu: &[u8]) -> bool {
         if self.mode == Mode::Secondary {
             return station == self.own && self.withdraw_from_secondary(asdu);
