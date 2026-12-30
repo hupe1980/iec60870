@@ -7,8 +7,6 @@ author = "Frank Hübner"
 compile_sass = false
 minify_html = true
 build_search_index = true
-generate_feeds = true
-feed_filenames = ["atom.xml"]
 
 taxonomies = []
 

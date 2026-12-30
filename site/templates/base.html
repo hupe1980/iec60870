@@ -48,7 +48,6 @@
 <meta name="color-scheme" content="light dark">
 
 <link rel="icon" href="{{ get_url(path='favicon.svg') | safe }}" type="image/svg+xml">
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml') | safe }}">
 <link rel="stylesheet" href="{{ get_url(path='css/main.css', cachebust=true) | safe }}">
 
 <link id="hl-light" rel="stylesheet" href="{{ get_url(path='giallo-light.css') | safe }}" media="(prefers-color-scheme: light)">
@@ -141,7 +140,6 @@ try {
     </p>
     <nav aria-label="Footer">
       <a href="{{ config.extra.repository }}" rel="noopener">Source</a>
-      <a href="{{ get_url(path='atom.xml') | safe }}">Feed</a>
     </nav>
   </div>
 </footer>

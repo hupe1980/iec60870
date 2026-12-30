@@ -1,6 +1,6 @@
 +++
 title = "IEC 60870-5-101 over a serial line in Rust"
-description = "Run an IEC 101 master or outstation on a serial port: balanced and unbalanced FT 1.2 links, link addresses, baud rates and field widths."
+description = "Run an IEC 101 master or outstation on a serial port: balanced, unbalanced and multi-drop FT 1.2 links, baud rates and field widths."
 weight = 4
 [extra]
 nav_title = "IEC 101"
@@ -33,6 +33,23 @@ while let Some(event) = master.next_event()? {
 ```
 
 Requests are methods of the station; each returns an id, and `Event::Request { id, progress }` reports how it goes. `Error::Timeout(Awaiting::Transmission)` means a request never left, for example because the outstation did not answer its poll.
+
+## Poll several outstations on one line
+
+Give the primary every link address. It polls them in turn, and a silent one does not stall the others. A `ControllingStation` serves one outstation, so on a multi-drop line use the link directly and name the outstation in each call:
+
+```rust
+use iec60870::cs101::Class;
+
+let (one, two) = (LinkAddress(1), LinkAddress(2));
+let link = Cs101Link::primary(&[one, two], Config::for_baud_rate(9600))?;
+let mut line = cs101::open_serial("/dev/ttyUSB0", 9600, link)?;
+
+line.with(|link, now| link.submit_to(two, &asdu, Class::One, now))?;
+line.with(|link, _| link.withdraw_from(two, &asdu)); // true if it had not left yet
+```
+
+`asdu` holds the encoded octets. Events name the `station` they came from. `withdraw` without an address takes back the first match for any outstation.
 
 ## Serve points on a line
 

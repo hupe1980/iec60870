@@ -8,9 +8,15 @@ A Rust library and CLI for IEC 60870-5-104 and -101 telecontrol. Build a SCADA c
 
 Usable in both roles over IEC 104 and IEC 101, and tested in CI against lib60870-C and Wireshark. Before 1.0 a minor release may break the API; see the [changelog](CHANGELOG.md). It is not laboratory-certified and does not implement IEC 62351-5 application authentication. Report vulnerabilities through [SECURITY.md](SECURITY.md).
 
-## Install the CLI with Homebrew
+## Install
 
-On Apple Silicon Macs and Linux (x86-64 or ARM64), install the CLI and decode your first IEC 104 frame:
+Add the library to a Rust project:
+
+```sh
+cargo add iec60870
+```
+
+On Apple Silicon Macs and Linux (x86-64 or ARM64), install the CLI with Homebrew and decode an IEC 104 frame:
 
 ```sh
 brew install hupe1980/tap/iec60870
@@ -68,7 +74,7 @@ Decode errors name the field and octet offset.
 iec60870 sim --demo
 ```
 
-With the simulator running, open another terminal and run `iec60870 client 127.0.0.1:2404 read 110`. The demo’s initial reading is `step 5`. The [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) covers packet captures, JSON output, station files and serial monitoring.
+With the simulator running, open another terminal and run `iec60870 client 127.0.0.1:2404 read 110`. The demo's initial reading is `step 5`. The [CLI guide](https://hupe1980.github.io/iec60870/docs/cli/) covers packet captures, JSON output, station files and serial monitoring.
 
 ## Choose Cargo features
 

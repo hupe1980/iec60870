@@ -53,8 +53,17 @@ control fields and, when present, `asdu` with typed addresses, values, quality
 arrays and object metadata. Explanations appear in `explain`; unknown data is
 hex in `raw`. Station clock readings appear in `time_text`. `--tz ZONE` names the station clock (`utc`, `cet-cest` or `±HH:MM`) and adds an RFC 3339 UTC `time` to each valid CP56 reading whose SU flag fits ZONE.
 Keys may be added; existing keys and types are stable within the release series.
-Diagnostics go to stderr. Exit status is 0 for success, 1 for input or runtime
-failure, and 2 for usage errors.
+Diagnostics go to stderr.
+
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Invalid input, an unreadable file or credential, or a failed file transfer |
+| 2 | Invalid arguments |
+| 3 | The station refused the request |
+| 4 | Connection, TLS handshake or certificate check failed, or the station did not answer in time |
 
 ### Option reference
 
@@ -138,7 +147,7 @@ accept = true
 
 Point groups range from 1 to 16. Counter groups range from 1 to 4. Time settings are `"none"` and `"cp56"`. Numeric points can declare a walk, for example `walk = { step = 0.5, min = 220, max = 240, every = "1s" }` on a float initially set to 230. Bounds must include the initial value. Use a positive integer duration in milliseconds (`ms`), seconds (`s` or bare), or minutes (`m`). Integer-valued points take whole-number steps.
 
-Command kinds are `single`, `double`, `step`, `scaled`, `normalized`, `setpoint` (float status) and `bits` (bitstring status). Modes are `sbo`, `direct` and `both`. Validation is offline. A bad file exits with status 1 and a diagnostic on stderr. Invalid CLI arguments exit with status 2.
+Command kinds are `single`, `double`, `step`, `scaled`, `normalized`, `setpoint` (float status) and `bits` (bitstring status). Modes are `sbo`, `direct` and `both`. Validation is offline.
 
 ## Serve a simulated station
 
@@ -175,7 +184,7 @@ Use `--points FILE` for your own TOML image and `--ca N` to select a station (de
 | `scaled` | An integer from −32768 through 32767 |
 | `bits` | Unsigned 32-bit integer in decimal or with a `0x` hexadecimal prefix |
 
-The preview evaluates select-before-operate by default. Use `--direct` to evaluate direct mode. Bitstring commands always use direct mode. Both predicted decisions exit with status 0. For scripts, read the `decision` field of the single `--json` record. A refusal includes a `reason`. An accepted command with linked status includes the status IOA and its `before` and `after` values in `feedback`. Invalid arguments exit with status 2 and invalid TOML exits with status 1.
+The preview evaluates select-before-operate by default. Use `--direct` to evaluate direct mode. Bitstring commands always use direct mode. Both predicted decisions exit with status 0. For scripts, read the `decision` field of the single `--json` record. A refusal includes a `reason`. An accepted command with linked status includes the status IOA and its `before` and `after` values in `feedback`.
 
 ## Read and watch a station
 
@@ -194,7 +203,7 @@ The target accepts a hostname, IPv4 address or bracketed IPv6 address with an op
 
 `watch` starts with a general interrogation. Use `--no-gi` for subsequent changes only. The selected common address filters point updates, including spontaneous changes. To watch every station on the connection, use the broadcast address for the configured width (65535 for two octets, 255 for one). A terminal shows a sorted, height-limited table with per-point update counts and recently updated points highlighted. The footer shows the average update rate and the latest link or procedure event. A pipe or `--json` streams one record at a time. The display retains up to 65,536 addresses and counts additional observations. Use `LINES` and `COLUMNS` to set display dimensions when needed.
 
-`--timeout` bounds connection and protocol waits. Its default is 10 seconds, and the link supports up to 255 seconds. A negative station reply exits with status 3. Connection failure, timeout or disconnection exits with status 4. Invalid arguments exit with status 2.
+`--timeout` bounds connection and protocol waits. Its default is 10 seconds, and the link supports up to 255 seconds.
 
 ## List and download station files
 
@@ -208,8 +217,6 @@ iec60870 client rtu.example --ca 1 get 30000 2 --output disturbance.bin --max-by
 Both actions use a single station address and support the same TLS options as point queries. Name `0` requests the station’s default record at that IOA. The directory supports up to 4096 entries. In JSON mode it emits one `file` record per entry with `ca`, `ioa`, `name`, `bytes`, the raw status octet, and the station creation timestamp. A final `done` record gives the entry count, including zero for an empty directory.
 
 `get` checks the peer’s announced length against `--max-bytes` (default 16,777,215) and verifies section and file checksums. The output directory must already exist and allow temporary files. The CLI checks this before connecting. It saves the verified bytes under the path you chose and preserves existing files. A successful JSON receipt includes `action=get`, the addresses, `requested_name`, `bytes` and `output`. Binary data goes only to the file.
-
-A refused selection exits 3. Oversized, malformed or aborted transfers and local save errors exit 1. A connection failure or timeout exits 4. Pick a fresh destination for a retry.
 
 ## Read a station over mutual TLS
 
@@ -225,7 +232,7 @@ The TLS default port is 19998. An explicit port takes precedence. The client ver
 iec60870 client 192.0.2.10:19998 --tls ca.pem operator.pem operator.key --tls-server-name rtu.example gi
 ```
 
-Each PEM input must be a regular file of at most 1 MiB. The client reads credentials before connecting. Invalid or unreadable credentials exit with status 1. Incomplete options or a build missing the TLS feature exit with status 2. A failed handshake or certificate check exits with status 4. The client never retries in plaintext. Point records and exit codes for station replies use the same format as a plain connection.
+Each PEM input must be a regular file of at most 1 MiB. The client reads credentials before connecting. The client never retries in plaintext.
 
 ## Synchronize a station clock
 
@@ -238,7 +245,7 @@ iec60870 client 127.0.0.1 --ca 1 clock
 
 The client samples the host’s wall clock, in UTC or in the station’s `--tz ZONE`, and waits for the addressed station to confirm the request. Time-tagged commands use the same clock. The simulator applies the offset to its own time tags.
 
-With `--json`, success produces one record, for example `{"kind":"done","action":"clock","ca":1,"seconds":0.002}`. A broadcast address exits with status 2 before connecting. A negative station reply exits with status 3. A connection or confirmation timeout exits with status 4.
+With `--json`, success produces one record, for example `{"kind":"done","action":"clock","ca":1,"seconds":0.002}`. A broadcast address is refused before connecting.
 
 ## Send a command
 
@@ -261,7 +268,7 @@ iec60870 client 127.0.0.1 cmd 5002 step up --direct --time
 
 The default is select-before-operate. The client validates the value, then announces the type, command, address and mode on stderr before it connects. It prints one line per step: `selected`, `confirmed` and `terminated`. A direct command has no `selected` step. With `--json`, each step is a record such as `{"kind":"step","action":"cmd","ca":1,"ioa":5000,"command":"double OFF","type_id":46,"mode":"sbo","step":"terminated","seconds":0.001}`.
 
-A negative confirmation prints a `refused` step with the cause (`cause` and `cause_name` in JSON) and exits with status 3. A value that does not parse for its kind, a broadcast address or an address beyond the field width exits with status 2 before connecting. A connection failure or a missing confirmation or termination within `--timeout` exits with status 4. The command does not prompt, and it supports mutual TLS.
+A negative confirmation prints a `refused` step with the cause (`cause` and `cause_name` in JSON). A value that does not parse for its kind, a broadcast address or an address beyond the field width is refused before connecting. The command does not prompt.
 
 ## Capture from an interface
 

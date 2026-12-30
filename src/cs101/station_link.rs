@@ -16,7 +16,8 @@ const fn submit_error(e: SubmitError) -> LinkError {
 
 /// The link of a point-to-point station: a balanced link, an unbalanced secondary, or an
 /// unbalanced primary with one secondary (a master polling several outstations runs one
-/// station per outstation above its own events, or uses the link directly).
+/// station per outstation above its own events and takes back with
+/// [`withdraw_from`](Cs101Link::withdraw_from), or uses the link directly).
 ///
 /// Events map one to one, with two 101 specifics: `Started` is the link reset (101 has no
 /// STARTDT, so [`start`](StationLink::start) is a no-op and [`stop`](StationLink::stop) is

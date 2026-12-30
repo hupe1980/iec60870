@@ -1,6 +1,6 @@
 [package]
 name = "iec60870"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.88"
 authors = ["hupe1980"]
@@ -10,7 +10,7 @@ repository = "https://github.com/hupe1980/iec60870"
 homepage = "https://hupe1980.github.io/iec60870"
 documentation = "https://docs.rs/iec60870"
 readme = "README.md"
-keywords = ["iec60870", "iec104", "scada", "telecontrol", "rtu"]
+keywords = ["iec60870", "iec104", "iec101", "scada", "rtu"]
 categories = ["network-programming", "embedded", "no-std", "parser-implementations"]
 # Keep the release independent of ignored files and nested reference checkouts.
 include = [

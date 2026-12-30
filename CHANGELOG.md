@@ -5,7 +5,9 @@ All notable changes to this crate are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0 a minor release may
 break the API. A change to what goes on the wire is marked ⚠.
 
-## Unreleased
+## 0.8.1 — 2026-12-30
+
+A master takes back a command from the outstation it was queued for.
 
 ### Added
 

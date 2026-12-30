@@ -8,18 +8,21 @@ nav_title = "Getting started"
 
 A controlling station (client) asks an outstation (server) for its current points. IEC 104 carries these messages over TCP. Each application service data unit (ASDU) identifies the station, the type of data and why it was sent.
 
-To inspect a frame or run the simulator with Homebrew, follow the [CLI installation guide](@/docs/cli.md#install-the-cli).
+```sh
+cargo add iec60870
+```
+
+To decode a frame or run a simulator without writing code, follow the [CLI installation guide](@/docs/cli.md#install-the-cli).
 
 ## Run a loopback interrogation
 
-From a source checkout with Rust 1.88 or newer, run the codec example and then the station example.
+From a source checkout with Rust 1.88 or newer:
 
 ```sh
-cargo run --example asdu
 cargo run --example client
 ```
 
-With no address argument, the client starts an outstation on loopback, starts data transfer and prints the points returned by a general interrogation. To inspect the public API and examples for every feature locally, run `cargo doc --all-features --no-deps --open`.
+With no address argument, the client starts an outstation on loopback, starts data transfer and prints the points returned by a general interrogation.
 
 The demo reports these points among its events:
 
